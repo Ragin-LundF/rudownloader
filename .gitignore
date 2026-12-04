@@ -1,0 +1,16 @@
+.DS_Store
+.idea/*
+*.iws
+*.iml
+*.ipr
+!.idea/inspectionProfiles
+!.idea/inspectionProfiles/*
+!.run/
+.vscode/*
+.plan
+
+# Rust
+/target
+
+# specifications
+/specs
