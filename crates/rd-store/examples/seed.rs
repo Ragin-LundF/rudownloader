@@ -102,6 +102,7 @@ fn link(id: LinkId, folder: &Path, list: PackageList) -> Result<Link, Box<dyn Er
             selected: 0,
             package_hint: None,
             headers: Vec::new(),
+            restricted: false,
         },
         status,
         part_path: None,

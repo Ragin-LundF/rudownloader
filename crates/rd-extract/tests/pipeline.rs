@@ -96,16 +96,33 @@ fn item_for(url: &Url) -> Resolved {
         selected: 0,
         package_hint: None,
         headers: Vec::new(),
+        restricted: false,
     }])
 }
 
 fn pipeline(extractors: Vec<Arc<Fake>>, limits: PipelineLimits) -> Pipeline {
-    let extractors = extractors
-        .into_iter()
-        .map(|e| e as Arc<dyn Extractor>)
-        .collect();
-    let registry = ExtractorRegistry::new(extractors).unwrap();
-    Pipeline::new(registry, Arc::new(Settings::default()), limits)
+    guarded_pipeline(extractors.clone(), extractors, limits)
+}
+
+/// `guarded` stands for the same extractors built on the guarded client.
+fn guarded_pipeline(
+    open: Vec<Arc<Fake>>,
+    guarded: Vec<Arc<Fake>>,
+    limits: PipelineLimits,
+) -> Pipeline {
+    let registry = |extractors: Vec<Arc<Fake>>| {
+        let extractors = extractors
+            .into_iter()
+            .map(|e| e as Arc<dyn Extractor>)
+            .collect();
+        ExtractorRegistry::new(extractors).unwrap()
+    };
+    Pipeline::new(
+        registry(open),
+        registry(guarded),
+        Arc::new(Settings::default()),
+        limits,
+    )
 }
 
 fn sources(items: &[MediaItem]) -> Vec<String> {
@@ -163,7 +180,7 @@ async fn url_without_extractor_is_unsupported() {
     assert!(resolution.items.is_empty());
     assert!(matches!(
         resolution.errors[..],
-        [(_, ExtractError::Unsupported)]
+        [(_, ExtractError::Unsupported, false)]
     ));
 }
 
@@ -190,7 +207,7 @@ async fn links_are_followed_up_to_the_depth_limit() {
 
     assert!(resolution.items.is_empty());
     assert!(
-        matches!(&resolution.errors[..], [(cut, ExtractError::DepthLimit)] if cut.path() == "/3"),
+        matches!(&resolution.errors[..], [(cut, ExtractError::DepthLimit, _)] if cut.path() == "/3"),
         "{:?}",
         resolution.errors
     );
@@ -259,7 +276,7 @@ async fn errors_of_found_links_are_reported_next_to_the_items() {
 
     assert_eq!(sources(&resolution.items), ["https://a.example/file"]);
     assert!(
-        matches!(&resolution.errors[..], [(gone, ExtractError::Offline)] if gone.path() == "/gone")
+        matches!(&resolution.errors[..], [(gone, ExtractError::Offline, true)] if gone.path() == "/gone")
     );
 }
 
@@ -313,7 +330,7 @@ async fn a_slow_extractor_times_out() {
 
     assert!(matches!(
         resolution.errors[..],
-        [(_, ExtractError::Network(_))]
+        [(_, ExtractError::Network(_), false)]
     ));
     assert_eq!(started.elapsed(), Duration::from_secs(30));
 }
@@ -367,9 +384,10 @@ impl Extractor for Hanging {
 #[tokio::test(start_paused = true)]
 async fn dropping_the_resolve_future_cancels_the_extractor() {
     let dropped = Arc::new(AtomicBool::new(false));
-    let registry = ExtractorRegistry::new(vec![Arc::new(Hanging(Arc::clone(&dropped)))]).unwrap();
+    let registry = || ExtractorRegistry::new(vec![Arc::new(Hanging(Arc::clone(&dropped)))]);
     let pipeline = Arc::new(Pipeline::new(
-        registry,
+        registry().unwrap(),
+        registry().unwrap(),
         Arc::new(Settings::default()),
         PipelineLimits::default(),
     ));
@@ -452,12 +470,20 @@ fn matching_takes_less_than_a_millisecond_per_url() {
 }
 
 fn http_item(source: &Url, download: &str) -> MediaItem {
+    item_with(source, http(download))
+}
+
+fn http(download: &str) -> Transfer {
+    Transfer::Http { url: url(download) }
+}
+
+fn item_with(source: &Url, transfer: Transfer) -> MediaItem {
     let Resolved::Items(mut items) = item_for(source) else {
         unreachable!()
     };
     items[0].variants.push(Variant {
         label: String::new(),
-        transfer: Transfer::Http { url: url(download) },
+        transfer,
         height: None,
         bitrate: None,
         codecs: None,
@@ -472,8 +498,8 @@ fn blocked(resolution: &rd_extract::Resolution) -> Vec<String> {
     resolution
         .errors
         .iter()
-        .filter(|(_, error)| matches!(error, ExtractError::LocalAddress))
-        .map(|(url, _)| url.to_string())
+        .filter(|(_, error, restricted)| matches!(error, ExtractError::LocalAddress) && *restricted)
+        .map(|(url, ..)| url.to_string())
         .collect()
 }
 
@@ -548,4 +574,137 @@ async fn local_urls_the_user_added_resolve_with_links_to_the_same_host() {
     assert!(direct.errors.is_empty());
     assert_eq!(sources(&page.items), ["http://192.168.1.10/movie.mkv"]);
     assert_eq!(blocked(&page), ["http://localhost/other.mkv"]);
+}
+
+#[tokio::test]
+async fn local_urls_inside_separate_hls_and_dash_transfers_are_blocked() {
+    let api = Fake::new(
+        r"^https://api\.example/",
+        0,
+        Box::new(|page| {
+            let separate = Transfer::Separate {
+                video: Box::new(http("https://cdn.example/v.mp4")),
+                audio: Box::new(http("http://127.0.0.1/a.m4a")),
+            };
+            let hls = Transfer::Hls {
+                master_or_media: url("http://10.0.0.1/master.m3u8"),
+                variant_id: String::new(),
+            };
+            let dash = Transfer::Dash {
+                mpd: url("http://[::1]/manifest.mpd"),
+                video: None,
+                audio: None,
+            };
+            Ok(Resolved::Items(vec![
+                item_with(page, separate),
+                item_with(page, hls),
+                item_with(page, dash),
+            ]))
+        }),
+    );
+    let pipeline = pipeline(vec![api], PipelineLimits::default());
+
+    let resolution = pipeline.resolve(url("https://api.example/video")).await;
+
+    assert!(resolution.items.is_empty());
+    assert_eq!(
+        blocked(&resolution),
+        [
+            "http://127.0.0.1/a.m4a",
+            "http://10.0.0.1/master.m3u8",
+            "http://[::1]/manifest.mpd"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn found_links_resolve_on_the_guarded_registry_and_their_items_are_restricted() {
+    let scanner = Fake::new(
+        r"^https://page\.example/$",
+        0,
+        Box::new(|_| Ok(Resolved::Links(vec![url("https://page.example/b.mp4")]))),
+    );
+    // Hands out a manifest on another host for the page the user added.
+    let api = Fake::new(
+        r"^https://api\.example/",
+        0,
+        Box::new(|page| {
+            Ok(Resolved::Items(vec![http_item(
+                page,
+                "https://cdn.example/v.mp4",
+            )]))
+        }),
+    );
+    let direct = |page: &Url| Ok(Resolved::Items(vec![http_item(page, page.as_str())]));
+    let open = Fake::new("^https?://", -100, Box::new(direct));
+    let guarded = Fake::new("^https?://", -100, Box::new(direct));
+    let pipeline = guarded_pipeline(
+        vec![scanner.clone(), api.clone(), open.clone()],
+        vec![scanner, api, guarded.clone()],
+        PipelineLimits::default(),
+    );
+
+    let page = pipeline.resolve(url("https://page.example/")).await;
+    let added = pipeline.resolve(url("https://files.example/f.zip")).await;
+    let from_api = pipeline.resolve(url("https://api.example/video")).await;
+
+    // Even a link to the page's own public host is guarded: its manifest could point anywhere.
+    assert_eq!(guarded.calls(), ["https://page.example/b.mp4"]);
+    assert_eq!(open.calls(), ["https://files.example/f.zip"]);
+    assert!(page.items[0].restricted);
+    assert!(!added.items[0].restricted);
+    assert!(from_api.items[0].restricted);
+}
+
+#[tokio::test]
+async fn a_restricted_input_stays_restricted_and_is_blocked_when_local() {
+    let direct = |page: &Url| Ok(Resolved::Items(vec![http_item(page, page.as_str())]));
+    let open = Fake::new("^https?://", -100, Box::new(direct));
+    let guarded = Fake::new("^https?://", -100, Box::new(direct));
+    let pipeline = guarded_pipeline(
+        vec![open.clone()],
+        vec![guarded.clone()],
+        PipelineLimits::default(),
+    );
+
+    let public = pipeline
+        .resolve_with_scan_depth(url("https://cdn.example/v.mp4"), 1, true)
+        .await;
+    let local = pipeline
+        .resolve_with_scan_depth(url("http://10.0.0.1/v.mp4"), 1, true)
+        .await;
+
+    assert_eq!(guarded.calls(), ["https://cdn.example/v.mp4"]);
+    assert!(open.calls().is_empty());
+    assert!(public.items[0].restricted);
+    assert!(local.items.is_empty());
+    assert_eq!(blocked(&local), ["http://10.0.0.1/v.mp4"]);
+}
+
+#[tokio::test]
+async fn links_to_the_same_local_host_on_another_port_stay_unrestricted() {
+    let nas = Fake::new(
+        r"^http://192\.168\.1\.10:8080/$",
+        0,
+        Box::new(|_| {
+            Ok(Resolved::Links(vec![url(
+                "http://192.168.1.10:9000/movie.mkv",
+            )]))
+        }),
+    );
+    let direct = |page: &Url| Ok(Resolved::Items(vec![http_item(page, page.as_str())]));
+    let open = Fake::new("^https?://", -100, Box::new(direct));
+    let guarded = Fake::new("^https?://", -100, Box::new(direct));
+    let pipeline = guarded_pipeline(
+        vec![nas.clone(), open.clone()],
+        vec![nas, guarded.clone()],
+        PipelineLimits::default(),
+    );
+
+    let page = pipeline.resolve(url("http://192.168.1.10:8080/")).await;
+
+    assert!(page.errors.is_empty());
+    assert_eq!(open.calls(), ["http://192.168.1.10:9000/movie.mkv"]);
+    assert!(guarded.calls().is_empty());
+    assert!(!page.items[0].restricted);
 }

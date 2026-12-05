@@ -13,8 +13,12 @@ workspace = true
 rd-core = { path = "../rd-core" }
 # Default features: rustls with the platform verifier (system roots), HTTP/2, proxy from env/system.
 reqwest = { version = "0.13.5", features = ["cookies"] }
-tokio = { version = "1.54.1", features = ["fs", "time"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["fs", "net", "time"] }
+# reqwest's connector-layer traits, for the guarded client.
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
 url = "2.5.9"
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "rt", "test-util"] }

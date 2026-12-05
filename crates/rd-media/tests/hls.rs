@@ -292,6 +292,35 @@ async fn drm_streams_are_refused_and_clear_key_aes_is_not() {
     assert!(matches!(result, Err(DownloadError::Drm { scheme }) if scheme == "FairPlay"));
 }
 
+#[tokio::test]
+async fn a_guarded_probe_refuses_a_media_playlist_on_a_local_address() {
+    let root = tempfile::tempdir().unwrap();
+    let base = Server::new(root.path(), &[]).start().await;
+    let local_media = base.join("media.m3u8").unwrap();
+    std::fs::write(
+        root.path().join("master.m3u8"),
+        format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n{local_media}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("media.m3u8"),
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n",
+    )
+    .unwrap();
+    // The master stands in for a public host: only it may reach the local test server.
+    let server = base.socket_addrs(|| None).unwrap()[0];
+    let clients = rd_net::build_clients_resolving(&[("cdn.example", server)]).unwrap();
+    let mut master = base.join("master.m3u8").unwrap();
+    master.set_host(Some("cdn.example")).unwrap();
+
+    let result = hls::variants(&clients.guarded, &master).await;
+
+    assert!(
+        matches!(result, Err(ExtractError::LocalAddress)),
+        "{result:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn aborted_download_resumes_without_fetching_finished_segments_again() {
     if !ffmpeg_installed() {

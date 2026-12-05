@@ -23,6 +23,10 @@ pub struct MediaItem {
     /// Referer, cookies, user agent to use for the download. The store drops `Cookie` and
     /// `Authorization` on save (secrets belong in the keychain, Q12).
     pub headers: Vec<(String, String)>,
+    /// Found by the page scan or an extractor rather than chosen by the user: downloaded with the
+    /// guarded client, which refuses local addresses (Q-313). Set by the pipeline.
+    #[serde(default)]
+    pub restricted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

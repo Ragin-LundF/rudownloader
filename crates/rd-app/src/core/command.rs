@@ -26,10 +26,14 @@ pub enum Command {
         index: usize,
     },
     /// Resolves the source URL of an Add links entry again (same package, same deep-analyse choice)
-    /// and replaces the entry with the result. Also "Allow anyway" for a link blocked as a local address:
-    /// the URL is then the input, which is never blocked.
+    /// and replaces the entry with the result. A found link stays restricted (`MediaItem::restricted`,
+    /// SSRF guard): "Check again". `allow_local` is "Allow anyway" for a link blocked as a local
+    /// address: the URL is then resolved like typed input, never blocked nor restricted.
+    /// shortcut: a blocked extractor item is rechecked as its bare transfer URL, so the extractor's title,
+    /// headers and variants are lost; re-run the page with that host allowed if users need them.
     Recheck {
         link: LinkId,
+        allow_local: bool,
     },
     /// Renames an Add links package (sanitised: it becomes a folder name). A blank name is ignored.
     RenamePackage {

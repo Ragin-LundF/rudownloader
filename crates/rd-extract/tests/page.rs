@@ -290,6 +290,7 @@ impl Extractor for Fallback {
             selected: 0,
             package_hint: None,
             headers: Vec::new(),
+            restricted: false,
         }]))
     }
 }
@@ -304,9 +305,10 @@ fn pipeline(fallback: Option<Fallback>) -> Pipeline {
         Arc::new(PageScanExtractor::new(client())),
     ];
     extractors.extend(fallback.map(|fallback| Arc::new(fallback) as Arc<dyn Extractor>));
-    let registry = ExtractorRegistry::new(extractors).unwrap();
+    let registry = ExtractorRegistry::new(extractors.clone()).unwrap();
     Pipeline::new(
         registry,
+        ExtractorRegistry::new(extractors).unwrap(),
         Arc::new(Settings::default()),
         PipelineLimits::default(),
     )
@@ -344,7 +346,7 @@ async fn self_linking_page_is_scanned_once_without_fallback() {
         let errors: Vec<String> = resolution
             .errors
             .iter()
-            .map(|(url, error)| format!("{} {error}", url.path()))
+            .map(|(url, error, _)| format!("{} {error}", url.path()))
             .collect();
         assert_eq!(errors, ["/other unsupported"]);
     }
@@ -355,7 +357,7 @@ async fn deep_analyse_also_scans_the_pages_found_on_the_page() {
     let base = start_server(Arc::default()).await;
 
     let resolution = pipeline(None)
-        .resolve_with_scan_depth(base.join("/self").unwrap(), 2)
+        .resolve_with_scan_depth(base.join("/self").unwrap(), 2, false)
         .await;
 
     let mut files: Vec<&str> = resolution

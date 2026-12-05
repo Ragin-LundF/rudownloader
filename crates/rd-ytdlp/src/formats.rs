@@ -113,6 +113,7 @@ pub(crate) fn resolved(
         selected,
         package_hint: None,
         headers: Vec::new(),
+        restricted: false,
     }]))
 }
 

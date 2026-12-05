@@ -89,7 +89,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("problem.unsupported_hint", "No downloadable file or video was found behind it."),
     ("problem.network_hint", "{reason}. Check your internet connection, then check the link again."),
     ("problem.other_hint", "The site answered: {reason}."),
-    ("problem.local_address_hint", "A page pointed to this computer or your local network, so it wasn't opened. Allow it only if you trust the page."),
+    ("problem.local_address_hint", "A page pointed to this computer or your local network, so it wasn't opened. Allow it only if you trust the page. Allow anyway checks the link on its own, so a title or quality choice the page offered is not kept."),
     ("add.highest", "Highest available"),
     ("card.video", "▶  Video"),
     ("card.audio_only", "♪  Audio only"),

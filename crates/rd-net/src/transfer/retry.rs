@@ -29,7 +29,10 @@ pub enum Failure {
 
 impl From<reqwest::Error> for Failure {
     fn from(error: reqwest::Error) -> Self {
-        if error.is_builder() {
+        // Asking again would be refused again.
+        if crate::refused_local(&error) {
+            Self::Fatal(DownloadError::LocalAddress)
+        } else if crate::guard::unreadable_target(&error) || error.is_builder() {
             Self::Fatal(DownloadError::Network(error.to_string()))
         } else {
             Self::Transient(error.to_string())

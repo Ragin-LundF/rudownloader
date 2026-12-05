@@ -422,6 +422,7 @@ pub(crate) fn to_extract_error(error: DownloadError) -> ExtractError {
     match error {
         DownloadError::Drm { scheme } => ExtractError::Drm { scheme },
         DownloadError::Stream(message) => ExtractError::Parse(message),
+        DownloadError::LocalAddress => ExtractError::LocalAddress,
         error => ExtractError::Network(error.to_string()),
     }
 }

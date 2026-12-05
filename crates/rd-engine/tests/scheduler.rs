@@ -117,6 +117,7 @@ fn download_of(id: i64, host: &str, transfer: Transfer) -> QueuedDownload {
             downloaded: Arc::new(AtomicU64::new(0)),
             expected_size: None,
         },
+        restricted: false,
     }
 }
 
@@ -407,6 +408,33 @@ async fn panicking_downloader_fails_the_item_and_frees_its_slot() {
     })
     .await;
     wait_for(&mut events, 2, completed).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restricted_items_run_on_the_guarded_downloader() {
+    let (open, guarded) = (Arc::new(Scripted::default()), Arc::new(Scripted::default()));
+    open.plan(1, Step::Done("open"));
+    guarded.plan(2, Step::Done("guarded"));
+    let mut registry = DownloaderRegistry::default();
+    registry.register(Arc::clone(&open) as Arc<dyn Downloader>);
+    registry.register_guarded(Arc::clone(&guarded) as Arc<dyn Downloader>);
+    // One at a time, so item 1's events come before item 2's.
+    let limits = Limits {
+        max_parallel: 1,
+        max_per_host: 1,
+    };
+    let (scheduler, mut events) = Scheduler::new(registry, limits, Handle::current());
+
+    scheduler.add(download(1, "a"));
+    scheduler.add(QueuedDownload {
+        restricted: true,
+        ..download(2, "a")
+    });
+
+    let first = wait_for(&mut events, 1, completed).await;
+    let second = wait_for(&mut events, 2, completed).await;
+    assert_eq!(completed_at(&first), PathBuf::from("open"));
+    assert_eq!(completed_at(&second), PathBuf::from("guarded"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -69,7 +69,7 @@ impl MagentaMusikExtractor {
             .get(url)
             .send()
             .await
-            .map_err(|error| ExtractError::Network(error.to_string()))?;
+            .map_err(rd_net::transfer::extract_error)?;
         check_status(response.status())?;
         read_capped(response).await
     }
@@ -172,6 +172,7 @@ impl Extractor for MagentaMusikExtractor {
             package_hint: Some(title.clone()),
             headers: Vec::new(),
             title,
+            restricted: false,
         }]))
     }
 }

@@ -464,6 +464,7 @@ fn stub_item(source: &str, file_name: &str, protocol: &str) -> MediaItem {
         selected: 0,
         package_hint: None,
         headers: Vec::new(),
+        restricted: false,
     }
 }
 
@@ -1296,8 +1297,12 @@ async fn check_again_replaces_the_failed_entry_in_its_package() {
         name: "Mine".to_owned(),
     });
 
-    core.send(Command::Recheck { link: old });
-    core.send(Command::Recheck { link: old });
+    for _ in 0..2 {
+        core.send(Command::Recheck {
+            link: old,
+            allow_local: false,
+        });
+    }
 
     let rechecked = wait_for(&core, "rechecked link", |s| {
         links(s).first().is_some_and(|l| l.startable)
@@ -1488,7 +1493,10 @@ async fn a_blocked_local_link_found_on_a_page_resolves_after_allow_anyway() {
         )
     );
 
-    core.send(Command::Recheck { link: blocked.id });
+    core.send(Command::Recheck {
+        link: blocked.id,
+        allow_local: true,
+    });
 
     let allowed = wait_for(&core, "allowed link", |s| {
         links(s).first().is_some_and(|l| l.startable)
@@ -1497,4 +1505,72 @@ async fn a_blocked_local_link_found_on_a_page_resolves_after_allow_anyway() {
     assert_eq!(links(&allowed)[0].status, LinkStatus::Online);
     assert_eq!(links(&allowed)[0].url.as_str(), "http://127.0.0.1:9/f.txt");
     core.shutdown().await;
+}
+
+fn stored_restrictions(dir: &Path) -> Vec<bool> {
+    let stored = rd_store::Store::open(&config(dir).database)
+        .unwrap()
+        .load_packages()
+        .unwrap();
+    stored
+        .iter()
+        .flat_map(|package| &package.links)
+        .map(|link| link.item.restricted)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_found_link_stays_restricted_when_checked_again_until_allowed_anyway() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugins = || Plugins {
+        extractors: vec![
+            extractor(r"^https://page\.example/", |_| {
+                Ok(Resolved::Links(vec![
+                    Url::parse("https://cdn.example/f.txt").unwrap(),
+                ]))
+            }),
+            extractor(r"^https://cdn\.example/", |url| {
+                Ok(Resolved::Items(vec![stub_item(
+                    url.as_str(),
+                    "f.txt",
+                    "dummy",
+                )]))
+            }),
+        ],
+        ..Plugins::default()
+    };
+    let core = build_core(with_plugins(dir.path(), plugins()))
+        .await
+        .unwrap();
+    core.send(Command::AddText {
+        text: "https://page.example/".to_owned(),
+        deep_analyse: false,
+    });
+    let found = wait_for(&core, "found link", |s| links(s).len() == 1).await;
+    let old = links(&found)[0].id;
+    core.shutdown().await;
+    assert_eq!(stored_restrictions(dir.path()), [true]);
+
+    let checked_again = recheck_after_restart(dir.path(), plugins(), old, false).await;
+    assert_eq!(stored_restrictions(dir.path()), [true]);
+
+    recheck_after_restart(dir.path(), plugins(), checked_again, true).await;
+    assert_eq!(stored_restrictions(dir.path()), [false]);
+}
+
+/// Starts the core on `dir`, rechecks `link` and stops it; returns the new link's id.
+async fn recheck_after_restart(
+    dir: &Path,
+    plugins: Plugins,
+    link: LinkId,
+    allow_local: bool,
+) -> LinkId {
+    let core = build_core(with_plugins(dir, plugins)).await.unwrap();
+    core.send(Command::Recheck { link, allow_local });
+    let rechecked = wait_for(&core, "rechecked link", |s| {
+        links(s).first().is_some_and(|l| l.id != link)
+    })
+    .await;
+    core.shutdown().await;
+    links(&rechecked)[0].id
 }

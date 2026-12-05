@@ -331,7 +331,7 @@ impl Actor {
             Command::AddText { text, deep_analyse } => self.add_text(&text, deep_analyse, None),
             Command::StartPending { packages, paused } => self.start_pending(&packages, paused),
             Command::SelectVariant { link, index } => self.select_variant(link, index),
-            Command::Recheck { link } => self.recheck(link),
+            Command::Recheck { link, allow_local } => self.recheck(link, allow_local),
             Command::RenamePackage { package, name } => self.rename_package(package, &name),
             Command::SetPackageFolder { package, folder } => {
                 self.set_package_folder(package, &folder);
@@ -410,7 +410,7 @@ impl Actor {
             self.emit(Event::Duplicates(duplicates));
         }
         for url in new {
-            self.resolve(url, deep_analyse, package.clone(), None);
+            self.resolve(url, deep_analyse, false, package.clone(), None);
         }
     }
 
@@ -418,6 +418,7 @@ impl Actor {
         &mut self,
         url: Url,
         deep_analyse: bool,
+        restricted: bool,
         package: Option<String>,
         replaces: Option<LinkId>,
     ) {
@@ -425,7 +426,9 @@ impl Actor {
         let scan_depth = if deep_analyse { 2 } else { 1 };
         let (pipeline, added) = (Arc::clone(&self.pipeline), self.added.clone());
         tokio::spawn(async move {
-            let resolution = pipeline.resolve_with_scan_depth(url, scan_depth).await;
+            let resolution = pipeline
+                .resolve_with_scan_depth(url, scan_depth, restricted)
+                .await;
             // The core stopped: the result is not needed any more.
             let _ = added.send(Added {
                 resolution,
@@ -437,17 +440,19 @@ impl Actor {
     }
 
     /// The entry stays until the new result replaces it, so its package (name, folder) is kept.
-    fn recheck(&mut self, id: LinkId) {
+    /// Only `allow_local` ("Allow anyway") lifts the restriction of a found link.
+    fn recheck(&mut self, id: LinkId, allow_local: bool) {
         let Some((package, link)) = self.position(id) else {
             return;
         };
-        let url = self.packages[package].links[link].item.source_url.clone();
+        let item = &self.packages[package].links[link].item;
+        let (url, restricted) = (item.source_url.clone(), item.restricted && !allow_local);
         // A second click while the first check runs.
         if self.packages[package].list != PackageList::AddLinks || self.resolving.contains(&url) {
             return;
         }
         let deep_analyse = self.deep_analysed.contains(&id);
-        self.resolve(url, deep_analyse, None, Some(id));
+        self.resolve(url, deep_analyse, restricted, None, Some(id));
     }
 
     /// Click'n'Load input is untrusted: the package name is sanitised, links only land on Add links.
@@ -793,6 +798,7 @@ impl Actor {
                 downloaded: Arc::new(AtomicU64::new(done)),
                 expected_size: variant.size,
             },
+            restricted: link.item.restricted,
         })
     }
 

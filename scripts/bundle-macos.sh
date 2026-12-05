@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds a universal (arm64 + x86_64) RuDownloader.app and .dmg under target/bundle.
+# Builds an Apple Silicon (arm64 only) RuDownloader.app and .dmg under target/bundle.
+# No x86_64 slice: Intel code needs Rosetta, which macOS 28 no longer has.
 # Signing: ad-hoc only (codesign -s -). No Developer ID signing or notarisation, so
 # Gatekeeper blocks the first launch: System Settings > Privacy & Security > Open Anyway.
 set -euo pipefail
@@ -7,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 APP_NAME=RuDownloader
 BUNDLE_ID=org.rudownloader.app # confirmed for the MVP (Q-315)
-TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+TARGET=aarch64-apple-darwin
 OUT=target/bundle
 APP="$OUT/$APP_NAME.app"
 export MACOSX_DEPLOYMENT_TARGET=11.0
@@ -15,16 +16,14 @@ export MACOSX_DEPLOYMENT_TARGET=11.0
 VERSION=$(cargo pkgid -p rd-app | sed 's/.*[#@]//')
 UNRAR_VERSION=$(cargo pkgid -p unrar_sys | sed 's/.*[#@]//')
 
-rustup target add "${TARGETS[@]}"
-for target in "${TARGETS[@]}"; do
-  cargo build --release --locked -p rd-app --target "$target"
-done
+rustup target add "$TARGET"
+cargo build --release --locked -p rd-app --target "$TARGET"
 
 rm -rf "$APP" "$OUT/$APP_NAME.dmg"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/licenses"
-binaries=()
-for target in "${TARGETS[@]}"; do binaries+=("target/$target/release/rd-app"); done
-lipo -create -output "$APP/Contents/MacOS/$APP_NAME" "${binaries[@]}"
+cp "target/$TARGET/release/rd-app" "$APP/Contents/MacOS/$APP_NAME"
+# Fails the build if anything but arm64 ends up in the app.
+[ "$(lipo -archs "$APP/Contents/MacOS/$APP_NAME")" = arm64 ]
 
 licenses="$APP/Contents/Resources/licenses"
 unrar_license=$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"unrar_sys-$UNRAR_VERSION"/vendor/unrar/license.txt | head -n 1)
@@ -60,6 +59,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>LSArchitecturePriority</key><array><string>arm64</string></array>
+  <key>LSRequiresNativeExecution</key><true/>
 </dict>
 </plist>
 PLIST

@@ -63,7 +63,7 @@ impl Extractor for GenericExtractor {
             .header(RANGE, "bytes=0-")
             .send()
             .await
-            .map_err(|error| ExtractError::Network(error.to_string()))?;
+            .map_err(rd_net::transfer::extract_error)?;
         check_status(response.status())?;
         let probe = Probe::from_response(&response);
         let item = match probe.kind() {
@@ -242,5 +242,6 @@ fn item(url: &Url, file_name: String, size: Option<u64>, variants: Vec<Variant>)
         selected: 0,
         package_hint: None,
         headers: Vec::new(),
+        restricted: false,
     }
 }

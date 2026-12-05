@@ -14,3 +14,6 @@
 
 # specifications
 /specs
+
+# app data of the "RuDownloader (dev data)" run configuration
+/.dev-data/

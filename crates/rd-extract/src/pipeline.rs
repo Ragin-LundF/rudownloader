@@ -39,8 +39,9 @@ impl Default for PipelineLimits {
 pub struct Resolution {
     pub input: Url,
     pub items: Vec<MediaItem>,
-    /// Failures of the input or of links found under it.
-    pub errors: Vec<(Url, ExtractError)>,
+    /// Failures of the input or of links found under it, with whether the URL is restricted
+    /// ([`MediaItem::restricted`]), as its item would have been.
+    pub errors: Vec<(Url, ExtractError, bool)>,
 }
 
 /// Resolver loop (02 B1): feeds URLs through the registry and follows `Resolved::Links` until only
@@ -48,22 +49,33 @@ pub struct Resolution {
 /// Cancel an input by dropping its `resolve` future.
 pub struct Pipeline {
     registry: ExtractorRegistry,
+    guarded: ExtractorRegistry,
     settings: Arc<Settings>,
     limits: PipelineLimits,
     slots: Semaphore,
     host_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
-type Step = (Url, u32, Result<Resolved, ExtractError>);
+/// One extractor run of the resolver loop.
+struct Step {
+    url: Url,
+    depth: u32,
+    restricted: bool,
+    result: Result<Resolved, ExtractError>,
+}
 
 impl Pipeline {
+    /// `guarded` resolves restricted links (found ones, Q-313): the same extractors as `registry`,
+    /// built on the guarded client.
     pub fn new(
         registry: ExtractorRegistry,
+        guarded: ExtractorRegistry,
         settings: Arc<Settings>,
         limits: PipelineLimits,
     ) -> Self {
         Self {
             registry,
+            guarded,
             settings,
             slots: Semaphore::new(limits.concurrency),
             limits,
@@ -73,29 +85,50 @@ impl Pipeline {
 
     /// Scans only the input page itself for links (R8 default).
     pub async fn resolve(&self, input: Url) -> Resolution {
-        self.resolve_with_scan_depth(input, 1).await
+        self.resolve_with_scan_depth(input, 1, false).await
     }
 
-    /// `scan_depth` 2 also scans the pages found on the input page ("deep analyse", R8).
-    pub async fn resolve_with_scan_depth(&self, input: Url, scan_depth: u32) -> Resolution {
-        let mut seen = HashSet::from([normalized(&input)]);
-        let mut pending = FuturesUnordered::new();
-        pending.push(self.step(input.clone(), 0, scan_depth));
+    /// `scan_depth` 2 also scans the pages found on the input page ("deep analyse", R8). A
+    /// `restricted` input (a found link checked again) stays restricted, and is blocked when local.
+    pub async fn resolve_with_scan_depth(
+        &self,
+        input: Url,
+        scan_depth: u32,
+        restricted: bool,
+    ) -> Resolution {
         let mut resolution = Resolution {
-            input,
+            input: input.clone(),
             items: Vec::new(),
             errors: Vec::new(),
         };
-        while let Some((url, depth, result)) = pending.next().await {
+        if restricted && is_local_host(&input) {
+            let error = (input, ExtractError::LocalAddress, true);
+            resolution.errors.push(error);
+            return resolution;
+        }
+        let mut seen = HashSet::from([normalized(&input)]);
+        let mut pending = FuturesUnordered::new();
+        pending.push(self.step(input, 0, restricted, scan_depth));
+        while let Some(Step {
+            url,
+            depth,
+            restricted,
+            result,
+        }) = pending.next().await
+        {
             match result {
                 Ok(Resolved::Items(items)) => {
-                    for item in items {
-                        match local_transfer_url(&item, &url) {
-                            Some(local) => resolution
-                                .errors
-                                .push((local.clone(), ExtractError::LocalAddress)),
-                            None => resolution.items.push(item),
+                    for mut item in items {
+                        let transfers = transfer_urls(&item);
+                        if let Some(local) = transfers.iter().find(|t| is_blocked(t, &url)) {
+                            let local = (*local).clone();
+                            let error = (local, ExtractError::LocalAddress, true);
+                            resolution.errors.push(error);
+                            continue;
                         }
+                        let found = transfers.iter().any(|t| is_restricted(t, &url));
+                        item.restricted = restricted || found;
+                        resolution.items.push(item);
                     }
                 }
                 Ok(Resolved::Links(links)) => {
@@ -103,29 +136,43 @@ impl Pipeline {
                         if !seen.insert(normalized(&link)) {
                             continue;
                         }
+                        let restricted = restricted || is_restricted(&link, &url);
                         if is_blocked(&link, &url) {
-                            resolution.errors.push((link, ExtractError::LocalAddress));
+                            let error = (link, ExtractError::LocalAddress, true);
+                            resolution.errors.push(error);
                         } else if depth < self.limits.max_depth {
-                            pending.push(self.step(link, depth + 1, scan_depth));
+                            pending.push(self.step(link, depth + 1, restricted, scan_depth));
                         } else {
-                            resolution.errors.push((link, ExtractError::DepthLimit));
+                            let error = (link, ExtractError::DepthLimit, restricted);
+                            resolution.errors.push(error);
                         }
                     }
                 }
-                Err(error) => resolution.errors.push((url, error)),
+                Err(error) => resolution.errors.push((url, error, restricted)),
             }
         }
         resolution
     }
 
-    async fn step(&self, url: Url, depth: u32, scan_depth: u32) -> Step {
-        let result = self.run_extractors(&url, depth, scan_depth).await;
-        (url, depth, result)
+    async fn step(&self, url: Url, depth: u32, restricted: bool, scan_depth: u32) -> Step {
+        let registry = if restricted {
+            &self.guarded
+        } else {
+            &self.registry
+        };
+        let result = self.run_extractors(registry, &url, depth, scan_depth).await;
+        Step {
+            url,
+            depth,
+            restricted,
+            result,
+        }
     }
 
     /// Matching extractors in priority order; `Unsupported` hands the URL to the next one.
     async fn run_extractors(
         &self,
+        registry: &ExtractorRegistry,
         url: &Url,
         depth: u32,
         scan_depth: u32,
@@ -141,7 +188,7 @@ impl Pipeline {
             depth,
             scan_depth,
         };
-        for extractor in self.registry.matching(url) {
+        for extractor in registry.matching(url) {
             let limit = extractor.timeout().unwrap_or(self.limits.timeout);
             match tokio::time::timeout(limit, extractor.resolve(url, &ctx)).await {
                 Ok(Err(ExtractError::Unsupported)) => continue,
@@ -172,31 +219,38 @@ impl Pipeline {
 /// SSRF guard (Q-313): a URL found on `found_on` must not reach into this machine or the LAN. The input
 /// itself is never checked (the user chose it), and neither are links to the host it was found on, so
 /// a page the user opened on their own NAS still works. "Allow anyway" adds a blocked URL as input.
-/// shortcut: redirects are not checked (the shared client follows them, also to local hosts), neither
-/// here nor at download time; add a redirect policy on a client used for found links if that matters.
 fn is_blocked(url: &Url, found_on: &Url) -> bool {
-    is_local_host(url) && url.host() != found_on.host()
+    is_local_host(url) && !same_host(url, found_on)
 }
 
-/// The first local URL an extractor put into the item's variants, if any.
-fn local_transfer_url<'a>(item: &'a MediaItem, found_on: &Url) -> Option<&'a Url> {
+/// Whether a URL from `found_on` is resolved and downloaded with the guarded client: every found URL
+/// except the page itself and links to the same local host (which [`is_blocked`] lets through).
+/// The guarded client also refuses local addresses behind names, redirects and manifest entries.
+fn is_restricted(url: &Url, found_on: &Url) -> bool {
+    normalized(url) != normalized(found_on) && !(is_local_host(url) && same_host(url, found_on))
+}
+
+/// Ports are ignored: the user chose that host, so another service on it is theirs as well.
+fn same_host(url: &Url, other: &Url) -> bool {
+    url.host() == other.host()
+}
+
+/// Every URL the item's variants download from.
+fn transfer_urls(item: &MediaItem) -> Vec<&Url> {
+    let mut urls = Vec::new();
     let mut transfers: Vec<&Transfer> = item.variants.iter().map(|v| &v.transfer).collect();
     while let Some(transfer) = transfers.pop() {
-        let url = match transfer {
-            Transfer::Http { url } | Transfer::YtDlp { url, .. } => url,
+        match transfer {
+            Transfer::Http { url } | Transfer::YtDlp { url, .. } => urls.push(url),
             Transfer::Hls {
                 master_or_media, ..
-            } => master_or_media,
-            Transfer::Dash { mpd, .. } => mpd,
+            } => urls.push(master_or_media),
+            Transfer::Dash { mpd, .. } => urls.push(mpd),
             Transfer::Separate { video, audio } => {
-                transfers.extend([video.as_ref(), audio.as_ref()]);
-                continue;
+                transfers.extend([video.as_ref(), audio.as_ref()])
             }
-            Transfer::Other { .. } => continue,
-        };
-        if is_blocked(url, found_on) {
-            return Some(url);
+            Transfer::Other { .. } => {}
         }
     }
-    None
+    urls
 }

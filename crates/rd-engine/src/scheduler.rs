@@ -22,6 +22,8 @@ pub struct QueuedDownload {
     pub host: String,
     pub transfer: Transfer,
     pub ctx: DownloadCtx,
+    /// Use the guarded downloader of the protocol ([`rd_core::MediaItem::restricted`]).
+    pub restricted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +75,7 @@ struct Entry {
     host: String,
     transfer: Arc<Transfer>,
     ctx: Arc<DownloadCtx>,
+    restricted: bool,
     status: DownloadStatus,
     /// Identifies the latest run, so a result of an older one is ignored.
     run: u64,
@@ -118,6 +121,7 @@ impl Scheduler {
             host: download.host,
             transfer: Arc::new(download.transfer),
             ctx: Arc::new(download.ctx),
+            restricted: download.restricted,
             status: DownloadStatus::Queued,
             run: 0,
             task: None,
@@ -240,12 +244,17 @@ impl Scheduler {
 
     /// Spawns the item's download; an unknown protocol fails the item instead. Returns whether it runs.
     fn launch(&self, entry: &mut Entry, run: u64) -> bool {
-        let found = self
+        let registry = self
             .shared
             .registry
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(entry.transfer.protocol());
+            .unwrap_or_else(PoisonError::into_inner);
+        let found = if entry.restricted {
+            registry.get_guarded(entry.transfer.protocol())
+        } else {
+            registry.get(entry.transfer.protocol())
+        };
+        drop(registry);
         let downloader = match found {
             Ok(downloader) => downloader,
             Err(error) => {

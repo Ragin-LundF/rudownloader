@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use rd_core::FileExistsPolicy;
-use rd_core::plugin::DownloadError;
+use rd_core::plugin::{DownloadError, ExtractError};
 use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
 use reqwest::{Client, Response, StatusCode};
 use tokio::fs;
@@ -56,6 +56,16 @@ pub fn without_credentials(headers: &[(String, String)]) -> Vec<(String, String)
         })
         .cloned()
         .collect()
+}
+
+/// A failed request as an extractor error; a guarded refusal stays recognisable, so the user is
+/// offered "Allow anyway" for it.
+pub fn extract_error(error: reqwest::Error) -> ExtractError {
+    if crate::refused_local(&error) {
+        ExtractError::LocalAddress
+    } else {
+        ExtractError::Network(error.to_string())
+    }
 }
 
 /// GET with the item's headers and an optional `(from, to)` byte range (guarded by `if_range`);

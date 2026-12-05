@@ -18,7 +18,7 @@ use rd_media::dash::DashProbe;
 use rd_media::hls::HlsProbe;
 use rd_media::{DashDownloader, HlsDownloader};
 use rd_net::transfer::RetryPolicy;
-use rd_net::{Client, RateLimiter};
+use rd_net::{Client, Clients, RateLimiter};
 use rd_store::{
     KeychainPasswords, PasswordStore, SettingsError, Store, StoreError, load_settings,
     migrate_plain_passwords, plain_passwords, save_settings,
@@ -102,7 +102,7 @@ pub async fn build_core(config: CoreConfig) -> Result<Core, CoreError> {
     let store = Store::open(&config.database)?;
     let packages = store.load_packages()?;
     let post_processed = store.post_processed()?;
-    let client = rd_net::build_client()?;
+    let clients = rd_net::build_clients()?;
     let limiter = Arc::new(RateLimiter::new(actor::speed_limit(&settings)));
     let tools = ToolSetup {
         releases: config.releases,
@@ -111,7 +111,7 @@ pub async fn build_core(config: CoreConfig) -> Result<Core, CoreError> {
         ffmpeg_path: settings.ffmpeg_path.clone(),
     };
     let components = Components {
-        client,
+        clients,
         limiter: Arc::clone(&limiter),
         plugins: config.plugins,
         passwords: config.passwords,
@@ -175,7 +175,7 @@ pub(super) fn usable_ytdlp(
 /// What the parts built from the settings need; kept by the core, so new settings apply without a
 /// restart (03 R28).
 pub(super) struct Components {
-    client: Client,
+    clients: Clients,
     limiter: Arc<RateLimiter>,
     plugins: Plugins,
     passwords: Arc<dyn PasswordStore>,
@@ -199,23 +199,40 @@ impl Components {
             downloaders,
             post_processors,
         } = self.plugins.clone();
-        let extractors = built_in_extractors(&self.client, ytdlp.clone())?
-            .into_iter()
-            .chain(extractors)
-            .collect();
-        let extractors = ExtractorRegistry::new(extractors)
-            .map_err(|error| CoreError::Extractors(error.to_string()))?;
+        let registry_on = |client: &Client, any_url_ytdlp: bool| {
+            let all = built_in_extractors(client, ytdlp.clone(), any_url_ytdlp)?
+                .into_iter()
+                .chain(extractors.iter().cloned())
+                .collect();
+            ExtractorRegistry::new(all).map_err(|error| CoreError::Extractors(error.to_string()))
+        };
+        // shortcut: yt-dlp runs as an external program that the guard cannot reach, so found links
+        // still go to it for its known hosts (public video sites), which may hand out any URL. Only its
+        // any-URL fallback is left out for them. Pass yt-dlp a proxy or address filter to close this.
         let pipeline = Pipeline::new(
-            extractors,
+            registry_on(&self.clients.open, true)?,
+            registry_on(&self.clients.guarded, false)?,
             Arc::new(settings.clone()),
             PipelineLimits::default(),
         );
         let mut registry = DownloaderRegistry::default();
-        for downloader in built_in_downloaders(settings, &self.client, &self.limiter, ytdlp)
+        let ytdlp = ytdlp.map(|ytdlp| ytdlp_downloader(settings, ytdlp, &self.limiter));
+        for downloader in built_in_downloaders(settings, &self.clients.open, &self.limiter)
             .into_iter()
+            .chain(ytdlp.clone())
             .chain(downloaders)
         {
             registry.register(downloader);
+        }
+        // Plugin downloaders stay out: one for http/hls/dash would replace the guarded built-in, so
+        // restricted items of plugin protocols are refused until the user allows them.
+        // shortcut: yt-dlp is registered as it is (the gap above), for the items its known-hosts
+        // extractor hands out.
+        for downloader in built_in_downloaders(settings, &self.clients.guarded, &self.limiter)
+            .into_iter()
+            .chain(ytdlp)
+        {
+            registry.register_guarded(downloader);
         }
         let mut chain = PostProcessorChain::default();
         let extract = ExtractOptions {
@@ -252,9 +269,11 @@ impl Components {
     }
 }
 
+/// `any_url_ytdlp` adds yt-dlp's fallback, which tries any URL (only for the open registry).
 fn built_in_extractors(
     client: &Client,
     ytdlp: Option<YtDlp>,
+    any_url_ytdlp: bool,
 ) -> Result<Vec<Arc<dyn Extractor>>, CoreError> {
     let hls = Arc::new(HlsProbe::new(client.clone()));
     let magenta = MagentaMusikExtractor::new(client.clone(), hls.clone())
@@ -270,20 +289,22 @@ fn built_in_extractors(
     ];
     if let Some(ytdlp) = ytdlp {
         extractors.push(Arc::new(YtDlpExtractor::hosts(ytdlp.clone())));
-        extractors.push(Arc::new(YtDlpExtractor::fallback(ytdlp)));
+        if any_url_ytdlp {
+            extractors.push(Arc::new(YtDlpExtractor::fallback(ytdlp)));
+        }
     }
     Ok(extractors)
 }
 
+/// The HTTP, HLS and DASH downloaders on `client`.
 fn built_in_downloaders(
     settings: &Settings,
     client: &Client,
     limiter: &Arc<RateLimiter>,
-    ytdlp: Option<YtDlp>,
 ) -> Vec<Arc<dyn Downloader>> {
     let retry = RetryPolicy::default();
     let (exists, ffmpeg) = (settings.file_exists, settings.ffmpeg_path.clone());
-    let mut downloaders: Vec<Arc<dyn Downloader>> = vec![
+    vec![
         Arc::new(
             HttpDownloader::new(client.clone(), settings.chunks_per_download, exists, retry)
                 .with_rate_limiter(Arc::clone(limiter)),
@@ -293,14 +314,17 @@ fn built_in_downloaders(
                 .with_rate_limiter(Arc::clone(limiter)),
         ),
         Arc::new(
-            DashDownloader::new(client.clone(), exists, retry, ffmpeg.clone())
+            DashDownloader::new(client.clone(), exists, retry, ffmpeg)
                 .with_rate_limiter(Arc::clone(limiter)),
         ),
-    ];
-    if let Some(ytdlp) = ytdlp {
-        downloaders.push(Arc::new(
-            YtDlpDownloader::new(ytdlp, exists, ffmpeg).with_rate_limiter(Arc::clone(limiter)),
-        ));
-    }
-    downloaders
+    ]
+}
+
+fn ytdlp_downloader(
+    settings: &Settings,
+    ytdlp: YtDlp,
+    limiter: &Arc<RateLimiter>,
+) -> Arc<dyn Downloader> {
+    let (exists, ffmpeg) = (settings.file_exists, settings.ffmpeg_path.clone());
+    Arc::new(YtDlpDownloader::new(ytdlp, exists, ffmpeg).with_rate_limiter(Arc::clone(limiter)))
 }

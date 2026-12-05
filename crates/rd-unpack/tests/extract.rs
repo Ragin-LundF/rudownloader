@@ -397,6 +397,7 @@ fn finished_link(id: i64, file: &Path) -> Link {
             selected: 0,
             package_hint: None,
             headers: Vec::new(),
+            restricted: false,
         },
         status: LinkStatus::Finished,
         // No part path: extraction must use the final path (the policy may have renamed the file).

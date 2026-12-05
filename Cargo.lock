@@ -4113,7 +4113,10 @@ version = "0.1.0"
 dependencies = [
  "rd-core",
  "reqwest",
+ "thiserror 2.0.21",
  "tokio",
+ "tower-layer",
+ "tower-service",
  "url",
 ]
 

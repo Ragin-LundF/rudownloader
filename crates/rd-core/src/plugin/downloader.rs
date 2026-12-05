@@ -74,16 +74,36 @@ pub enum DownloadError {
     Ffmpeg(String),
     #[error("size changed (expected {expected} bytes, got {got})")]
     SizeChanged { expected: u64, got: u64 },
+    /// A restricted item ([`crate::MediaItem::restricted`]) tried to reach this machine or the local
+    /// network, or has no guarded downloader (SSRF guard, Q-313). Same text as the extractor's
+    /// `LocalAddress`, so the user is offered "Allow anyway".
+    #[error("blocked: local address")]
+    LocalAddress,
 }
 
 #[derive(Default, Clone)]
 pub struct DownloaderRegistry {
     by_protocol: HashMap<&'static str, Arc<dyn Downloader>>,
+    guarded: HashMap<&'static str, Arc<dyn Downloader>>,
 }
 
 impl DownloaderRegistry {
     pub fn register(&mut self, downloader: Arc<dyn Downloader>) {
         self.by_protocol.insert(downloader.protocol(), downloader);
+    }
+
+    /// The downloader for restricted items ([`crate::MediaItem::restricted`]) of its protocol.
+    pub fn register_guarded(&mut self, downloader: Arc<dyn Downloader>) {
+        self.guarded.insert(downloader.protocol(), downloader);
+    }
+
+    /// The guarded downloader of `protocol`. Fails closed: a protocol without one is refused as
+    /// [`DownloadError::LocalAddress`], so the user decides with "Allow anyway".
+    pub fn get_guarded(&self, protocol: &str) -> Result<Arc<dyn Downloader>, DownloadError> {
+        self.guarded
+            .get(protocol)
+            .cloned()
+            .ok_or(DownloadError::LocalAddress)
     }
 
     pub fn get(&self, protocol: &str) -> Result<Arc<dyn Downloader>, DownloadError> {

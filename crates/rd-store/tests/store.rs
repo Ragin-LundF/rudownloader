@@ -34,6 +34,7 @@ fn item(source: &str, transfer: Transfer) -> MediaItem {
         selected: 0,
         package_hint: None,
         headers: vec![("Referer".to_owned(), "https://site.example/".to_owned())],
+        restricted: false,
     }
 }
 

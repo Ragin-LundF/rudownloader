@@ -89,7 +89,7 @@ pub(super) const STRINGS: &[(&str, &str)] = &[
     ("problem.unsupported_hint", "Dahinter wurde keine ladbare Datei und kein Video gefunden."),
     ("problem.network_hint", "{reason}. Prüfe deine Internetverbindung und dann den Link erneut."),
     ("problem.other_hint", "Die Seite antwortete: {reason}."),
-    ("problem.local_address_hint", "Eine Seite verwies auf diesen Computer oder dein lokales Netzwerk, daher wurde der Link nicht geöffnet. Erlaube ihn nur, wenn du der Seite vertraust."),
+    ("problem.local_address_hint", "Eine Seite verwies auf diesen Computer oder dein lokales Netzwerk, daher wurde der Link nicht geöffnet. Erlaube ihn nur, wenn du der Seite vertraust. „Trotzdem erlauben“ prüft den Link für sich allein, ein Titel oder eine Qualitätsauswahl der Seite geht dabei verloren."),
     ("add.highest", "Höchste verfügbare"),
     ("card.video", "▶  Video"),
     ("card.audio_only", "♪  Nur Audio"),

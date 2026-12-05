@@ -135,8 +135,8 @@ impl Problem {
         }
     }
 
-    /// The card's button: both resolve the link again ([`Command::Recheck`](crate::core::Command)),
-    /// which never blocks it, as it is then the input. Checking again can't help against DRM.
+    /// The card's button: both resolve the link again ([`Command::Recheck`](crate::core::Command));
+    /// only "Allow anyway" lifts the restriction of a found link. Checking again can't help against DRM.
     pub fn action(&self) -> Option<&'static str> {
         match self {
             Self::Drm => None,

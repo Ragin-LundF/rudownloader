@@ -83,7 +83,7 @@ impl Extractor for PageScanExtractor {
             .get(url.clone())
             .send()
             .await
-            .map_err(|error| ExtractError::Network(error.to_string()))?;
+            .map_err(rd_net::transfer::extract_error)?;
         check_status(response.status())?;
         if !is_html(&response) {
             return Err(ExtractError::Unsupported);

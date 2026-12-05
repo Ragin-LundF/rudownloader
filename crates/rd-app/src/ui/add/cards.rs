@@ -5,7 +5,7 @@ use eframe::egui::{
     Stroke, Ui, Vec2, WidgetInfo,
 };
 
-use super::model::{BrokenCard, Card, Choice, MediaCard, Mode};
+use super::model::{BrokenCard, Card, Choice, MediaCard, Mode, Problem};
 use crate::core::{Command, Core};
 use crate::ui::format;
 use crate::ui::i18n::t;
@@ -169,7 +169,10 @@ fn broken(ui: &mut Ui, card: &BrokenCard, core: &Core) {
             if let Some(action) = card.problem.action()
                 && ui.add(Button::new(action).small()).clicked()
             {
-                core.send(Command::Recheck { link: card.link });
+                core.send(Command::Recheck {
+                    link: card.link,
+                    allow_local: card.problem == Problem::LocalAddress,
+                });
             }
         });
         remove_button(ui, card.link, core);

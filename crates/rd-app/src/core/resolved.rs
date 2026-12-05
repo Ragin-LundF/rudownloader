@@ -17,8 +17,14 @@ pub(super) fn links(
         .errors
         .into_iter()
         // Links past the depth limit were never checked: not results.
-        .filter(|(_, error)| !matches!(error, ExtractError::DepthLimit))
-        .map(|(url, error)| (failed_item(url), status_of(&error)));
+        .filter(|(_, error, _)| !matches!(error, ExtractError::DepthLimit))
+        .map(|(url, error, restricted)| {
+            let item = MediaItem {
+                restricted,
+                ..failed_item(url)
+            };
+            (item, status_of(&error))
+        });
     resolution
         .items
         .into_iter()
@@ -68,6 +74,7 @@ fn failed_item(url: Url) -> MediaItem {
         package_hint: None,
         headers: Vec::new(),
         source_url: url,
+        restricted: false,
     }
 }
 
@@ -100,15 +107,23 @@ mod tests {
                 item("https://a.example/2", "y.mp4", Some("Live: Show/2024")),
             ],
             errors: vec![
-                (url("https://b.example/gone.zip"), ExtractError::Offline),
-                (url("https://b.example/"), ExtractError::Unsupported),
-                (url("https://b.example/deep"), ExtractError::DepthLimit),
+                (
+                    url("https://b.example/gone.zip"),
+                    ExtractError::Offline,
+                    true,
+                ),
+                (url("https://b.example/"), ExtractError::Unsupported, false),
+                (
+                    url("https://b.example/deep"),
+                    ExtractError::DepthLimit,
+                    true,
+                ),
             ],
         };
 
-        let found: Vec<(String, String, LinkStatus)> = links(resolution, None)
+        let found: Vec<(String, String, LinkStatus, bool)> = links(resolution, None)
             .into_iter()
-            .map(|(package, item, status)| (package, item.file_name, status))
+            .map(|(package, item, status)| (package, item.file_name, status, item.restricted))
             .collect();
 
         let failed = LinkStatus::Failed {
@@ -117,10 +132,25 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("a.example".into(), "_x.mp4".into(), LinkStatus::Online),
-                ("Live_ Show_2024".into(), "y.mp4".into(), LinkStatus::Online),
-                ("b.example".into(), "gone.zip".into(), LinkStatus::Offline),
-                ("b.example".into(), "b.example".into(), failed),
+                (
+                    "a.example".into(),
+                    "_x.mp4".into(),
+                    LinkStatus::Online,
+                    false
+                ),
+                (
+                    "Live_ Show_2024".into(),
+                    "y.mp4".into(),
+                    LinkStatus::Online,
+                    false
+                ),
+                (
+                    "b.example".into(),
+                    "gone.zip".into(),
+                    LinkStatus::Offline,
+                    true
+                ),
+                ("b.example".into(), "b.example".into(), failed, false),
             ]
         );
     }

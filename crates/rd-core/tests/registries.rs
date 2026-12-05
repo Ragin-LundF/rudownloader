@@ -135,6 +135,27 @@ fn downloader_registry_finds_by_protocol_key_and_reports_unknown_as_unsupported(
 }
 
 #[test]
+fn guarded_lookup_uses_only_guarded_downloaders_and_refuses_the_rest() {
+    let (normal, guarded): (Arc<dyn Downloader>, Arc<dyn Downloader>) =
+        (Arc::new(DummyDownloader), Arc::new(DummyDownloader));
+    let mut registry = DownloaderRegistry::default();
+    registry.register(Arc::clone(&normal));
+
+    assert!(matches!(
+        registry.get_guarded("http").err(),
+        Some(DownloadError::LocalAddress)
+    ));
+
+    registry.register_guarded(Arc::clone(&guarded));
+
+    assert!(Arc::ptr_eq(
+        &registry.get_guarded("http").unwrap(),
+        &guarded
+    ));
+    assert!(Arc::ptr_eq(&registry.get("http").unwrap(), &normal));
+}
+
+#[test]
 fn engine_reads_the_state_while_the_download_runs() {
     let state = Arc::new(Mutex::new(None));
     let ctx = DownloadCtx {
