@@ -60,17 +60,48 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, status: Status, height: f32) -> 
 }
 
 pub fn pill(ui: &mut Ui, status: Status) -> Response {
-    let p = Palette::of(ui.ctx());
-    let (fg, bg) = status_colors(status, p);
-    let text = format!("{}  {}", status_icon(status), status.label());
-    let galley = ui.painter().layout_no_wrap(text, semibold(12.0), fg);
-    let size = Vec2::new(galley.size().x + 18.0, 24.0);
+    let (fg, bg) = status_colors(status, Palette::of(ui.ctx()));
+    tag(ui, status_icon(status), status.label(), fg, bg)
+}
+
+/// A rounded icon-and-word pill; screen readers get the word.
+pub fn tag(ui: &mut Ui, icon: &str, label: &str, fg: Color32, bg: Color32) -> Response {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(format!("{icon}  {label}"), semibold(12.0), fg);
+    let (rect, response) = tag_shape(ui, galley.size().x, label, bg);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, fg);
+    response
+}
+
+/// A [`tag`] whose icon is a spinner: work in progress.
+pub fn spinner_tag(ui: &mut Ui, label: &str, fg: Color32, bg: Color32) -> Response {
+    const SPIN: f32 = 12.0;
+    const GAP: f32 = 6.0;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), semibold(12.0), fg);
+    let (rect, response) = tag_shape(ui, SPIN + GAP + galley.size().x, label, bg);
+    let left = rect.left() + TAG_PADDING;
+    let spinner = egui::Rect::from_min_size(
+        Pos2::new(left, rect.center().y - SPIN / 2.0),
+        Vec2::splat(SPIN),
+    );
+    egui::Spinner::new().color(fg).paint_at(ui, spinner);
+    let text = Pos2::new(left + SPIN + GAP, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(text, galley, fg);
+    response
+}
+
+const TAG_PADDING: f32 = 9.0;
+
+fn tag_shape(ui: &mut Ui, content_width: f32, label: &str, bg: Color32) -> (egui::Rect, Response) {
+    let size = Vec2::new(content_width + 2.0 * TAG_PADDING, 24.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
-    let pos = rect.center() - galley.size() / 2.0;
-    ui.painter().galley(pos, galley, fg);
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, status.label()));
-    response
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, label));
+    (rect, response)
 }
 
 /// Line plus soft fill of the last samples; `limit` draws a dashed line.
@@ -135,10 +166,10 @@ pub fn primary(ui: &mut Ui, label: &str, height: f32) -> Response {
 }
 
 /// Small count in the top right corner of `rect` (rail item).
-pub fn badge(ui: &Ui, rect: egui::Rect, count: usize) {
-    let p = Palette::of(ui.ctx());
+/// `ink` is the text colour on `fill`.
+pub fn badge(ui: &Ui, rect: egui::Rect, count: usize, fill: Color32, ink: Color32) {
     let center = rect.right_top() + Vec2::new(-14.0, 10.0);
-    ui.painter().circle_filled(center, 9.0, p.accent);
+    ui.painter().circle_filled(center, 9.0, fill);
     ui.painter().text(
         center,
         Align2::CENTER_CENTER,
@@ -148,7 +179,7 @@ pub fn badge(ui: &Ui, rect: egui::Rect, count: usize) {
             count.to_string()
         },
         semibold(11.0),
-        p.accent_ink,
+        ink,
     );
 }
 

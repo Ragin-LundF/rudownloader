@@ -188,6 +188,7 @@ fn single(format: &Format, page: &Url) -> Variant {
         transfer: Transfer::YtDlp {
             url: page.clone(),
             format: format.format_id.clone(),
+            account: None,
         },
         height: format.height.filter(|_| format.has_video()),
         bitrate: format.tbr.map(|tbr| (tbr * 1000.0) as u64),
@@ -219,6 +220,7 @@ fn pair(video: &Format, audio: &[&Format], page: &Url) -> Option<Variant> {
     variant.transfer = Transfer::YtDlp {
         url: page.clone(),
         format: format!("{}+{}", video.format_id, sound.format_id),
+        account: None,
     };
     variant.bitrate = Some(((video.bitrate() + sound.bitrate()) * 1000.0) as u64);
     variant.codecs = Some(
@@ -279,7 +281,7 @@ mod tests {
             .variants
             .iter()
             .map(|v| {
-                let Transfer::YtDlp { url, format } = &v.transfer else {
+                let Transfer::YtDlp { url, format, .. } = &v.transfer else {
                     panic!("not a yt-dlp transfer");
                 };
                 assert_eq!(url.as_str(), "https://www.youtube.com/watch?v=jNQXAC9IVRw");
@@ -347,6 +349,7 @@ mod tests {
             transfer: Transfer::YtDlp {
                 url: Url::parse("https://example.com/").unwrap(),
                 format: String::new(),
+                account: None,
             },
             height: Some(height),
             bitrate: None,

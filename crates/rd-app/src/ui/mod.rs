@@ -1,6 +1,7 @@
 //! The egui app (specs/ui-prototype): navigation rail, pages, toasts. Draws a frame only on input,
 //! on a new Core snapshot or when a toast expires; never continuously.
 
+mod accounts;
 mod add;
 mod downloads;
 mod dropped;
@@ -17,8 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align2, CentralPanel, Frame, Key, Modal, Order, Panel, RichText, Stroke, Ui,
-    ViewportCommand,
+    self, Align2, Frame, Key, Modal, Order, Panel, RichText, Stroke, Ui, ViewportCommand,
 };
 use rd_core::{Language, Settings, Theme};
 use rd_extract::normalized;
@@ -28,6 +28,7 @@ use url::Url;
 
 use crate::clipboard::{ArboardSource, ClipboardSuggestion, ClipboardWatcher};
 use crate::core::{Command, Core, Event, Snapshot};
+use accounts::AccountsView;
 use add::AddView;
 use downloads::{Actions, DownloadsView};
 use dropped::Rejection;
@@ -67,6 +68,7 @@ pub struct App {
     page: Page,
     downloads: DownloadsView,
     add: AddView,
+    accounts: AccountsView,
     settings: SettingsView,
     /// Theme, language and clipboard watch as last applied from the saved settings.
     applied: Option<(Theme, Language, bool)>,
@@ -106,6 +108,7 @@ impl App {
             page: Page::Downloads,
             downloads: DownloadsView::new(),
             add: AddView::default(),
+            accounts: AccountsView::new(),
             settings: SettingsView::new(&saved, passwords),
             applied: None,
             toasts,
@@ -118,8 +121,9 @@ impl App {
         }
     }
 
-    /// `pending` = downloadable links waiting on the Add links page (badge).
-    fn rail(&mut self, ui: &mut Ui, pending: usize) {
+    /// `pending` = downloadable links waiting on the Add links page, `bad` = accounts with a
+    /// problem (badges).
+    fn rail(&mut self, ui: &mut Ui, pending: usize, bad: usize) {
         let p = Palette::of(ui.ctx());
         let frame = Frame::new()
             .fill(p.surface)
@@ -136,16 +140,22 @@ impl App {
                         let label = t(label);
                         let hint = format!("{label} ({COMMAND_KEY}{})", index + 1);
                         let item = widgets::rail_item(ui, icon, label, self.page == page, &hint);
-                        if page == Page::AddLinks && pending > 0 {
-                            widgets::badge(ui, item.rect, pending);
+                        let badge = match page {
+                            Page::AddLinks if pending > 0 => {
+                                Some(("rail.files_waiting", pending, p.accent, p.accent_ink))
+                            }
+                            Page::Accounts if bad > 0 => {
+                                Some(("rail.accounts_bad", bad, p.warn, p.bg))
+                            }
+                            _ => None,
+                        };
+                        if let Some((key, count, fill, ink)) = badge {
+                            widgets::badge(ui, item.rect, count, fill, ink);
                             item.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::Role::Button,
                                     true,
-                                    tr(
-                                        "rail.files_waiting",
-                                        &[("label", &label), ("count", &pending)],
-                                    ),
+                                    tr(key, &[("label", &label), ("count", &count)]),
                                 )
                             });
                         }
@@ -187,7 +197,7 @@ impl App {
     }
 
     fn global_keys(&mut self, ctx: &egui::Context, core: &Core) {
-        if self.shortcuts || ctx.egui_wants_keyboard_input() {
+        if self.shortcuts || self.accounts.modal_open() || ctx.egui_wants_keyboard_input() {
             return;
         }
         let toggle_theme = ctx.input(|i| {
@@ -220,12 +230,20 @@ impl App {
     }
 
     /// Reads dropped text files into Add links off the UI thread; draws the overlay while files
-    /// hover (R3). Ignores drops while the shortcut sheet is open.
+    /// hover (R3). Ignores drops while the shortcut sheet is open; while an Accounts modal is open,
+    /// only its add dialog takes a dropped file (the cookies.txt).
     fn drop_files(&mut self, ctx: &egui::Context, core: &Core) {
         while let Ok(results) = self.dropped.1.try_recv() {
             self.add_dropped(results, core);
         }
         if self.shortcuts {
+            return;
+        }
+        if self.accounts.modal_open() {
+            let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
+            if let Some(path) = dropped.filter(|_| self.accounts.takes_files()) {
+                self.accounts.dropped(&path);
+            }
             return;
         }
         let (hovering, dropped) =
@@ -321,6 +339,7 @@ impl App {
                     };
                     self.toasts.info(title, toasts::url_list(&urls));
                 }
+                Event::AccountNotAdded { id, reason } => self.accounts.refused(id, reason),
             }
         }
     }
@@ -348,7 +367,12 @@ impl eframe::App for App {
         self.drop_files(&ctx, &core);
         self.downloads.refresh(core.snapshot());
         self.update_title(&ctx);
-        self.rail(ui, add::model::pending_files(&core.snapshot()));
+        let snapshot = core.snapshot();
+        self.rail(
+            ui,
+            add::model::pending_files(&snapshot),
+            self.accounts.badge(&snapshot),
+        );
         match self.page {
             Page::Downloads => {
                 let actions = Actions {
@@ -364,7 +388,7 @@ impl eframe::App for App {
                     self.page = Page::Downloads;
                 }
             }
-            Page::Accounts => placeholder(ui, t("page.accounts"), t("accounts.soon")),
+            Page::Accounts => self.accounts.show(ui, &core, &mut self.toasts),
             Page::Settings => self.settings.show(ui, &core),
         }
         for outcome in self.toasts.show(&ctx) {
@@ -449,16 +473,6 @@ fn knows(snapshot: &Snapshot, url: &Url) -> bool {
         .map(|link| &link.url)
         .chain(&snapshot.resolving)
         .any(|known| normalized(known) == *url)
-}
-
-fn placeholder(ui: &mut Ui, title: &str, text: &str) {
-    CentralPanel::default().show(ui, |ui| {
-        ui.vertical_centered(|ui| {
-            ui.add_space(96.0);
-            ui.label(RichText::new(title).font(bold(22.0)));
-            ui.label(RichText::new(text).color(Palette::of(ui.ctx()).text2));
-        });
-    });
 }
 
 /// String keys; key names that need no translation ("N", "Esc") are not in the tables and show as they are.

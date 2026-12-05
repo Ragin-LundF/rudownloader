@@ -47,6 +47,12 @@ pub fn show(
     if let Some(reason) = failure(package, selected) {
         ui.label(RichText::new(reason).size(13.0).color(p.err));
     }
+    if let Selected::Link(id) = selected
+        && let Some((note, problem)) = link(package, id).and_then(super::model::account_note)
+    {
+        let color = if problem { p.err } else { p.text2 };
+        ui.label(RichText::new(note).size(13.0).color(color));
+    }
     if status.is_dead() {
         let hint = t("details.dead_hint");
         ui.label(RichText::new(hint).size(13.0).color(p.text2));

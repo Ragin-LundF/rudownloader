@@ -16,9 +16,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 pub use crate::tools::ToolStatus;
-pub use command::{Command, Event};
+pub use command::{AccountInput, AccountRefusal, Command, Event};
 pub use compose::{CoreConfig, CoreError, Plugins, build_core};
-pub use snapshot::{LinkView, PackageView, Snapshot};
+pub use snapshot::{AccountView, LinkView, PackageView, Snapshot};
 
 /// Handle to the running core. Never blocks: commands are queued, the snapshot is a cheap `Arc` clone.
 pub struct Core {

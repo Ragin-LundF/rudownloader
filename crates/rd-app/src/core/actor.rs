@@ -1,11 +1,13 @@
 //! The core's single task: owns the lists, turns commands and download events into changes, and
 //! publishes snapshots and batched database writes.
 
+mod accounts;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rd_cnl::{CnlLinks, CnlServer};
 use rd_core::file_name::sanitize;
@@ -13,14 +15,14 @@ use rd_core::plugin::{
     DownloadCtx, DownloadError, DownloadOutcome, DownloaderRegistry, Finished, PostProcessorChain,
 };
 use rd_core::{
-    DownloadState, FinishedCleanup, Link, LinkId, LinkStatus, MediaItem, Package, PackageId,
-    PackageList, Settings,
+    AccountId, DownloadState, FinishedCleanup, Link, LinkId, LinkStatus, MediaItem, Package,
+    PackageId, PackageList, Settings,
 };
 use rd_engine::{DownloadStatus, Limits, QueuedDownload, Scheduler, SchedulerEvent};
 use rd_extract::{Pipeline, Resolution, extract_urls, normalized, split_duplicates};
 use rd_net::RateLimiter;
 use rd_store::Store;
-use rd_ytdlp::YtDlp;
+use rd_ytdlp::{AccountUse, CookieProblem, YtDlp};
 use tokio::sync::{broadcast, mpsc, watch};
 use url::Url;
 
@@ -30,6 +32,7 @@ use super::files::{free_part_path, package_folder, remove_link_files, subfolder_
 use super::persist::Flushed;
 use super::resolved::is_startable;
 use super::{Command, Core, Event, Snapshot, persist, resolved, snapshot};
+use crate::accounts::AccountStates;
 use crate::tools::{self, Job, Report, ToolSetup, ToolStatus};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -50,6 +53,8 @@ pub(super) struct Parts {
     pub cnl_port: u16,
     pub tools: ToolSetup,
     pub components: Components,
+    pub account_uses: mpsc::UnboundedReceiver<(Url, AccountUse)>,
+    pub home: Option<PathBuf>,
 }
 
 /// A queued or running download: the engine's shared progress and resume data.
@@ -117,6 +122,16 @@ pub(super) struct Actor {
     components: Components,
     ytdlp: Option<YtDlp>,
     tool_reports: mpsc::UnboundedSender<Report>,
+    /// In memory only (04 R1): every account starts unchecked.
+    pub(super) accounts: AccountStates,
+    /// Accounts with a check running and when it started; at most one check per account.
+    pub(super) checking: HashMap<AccountId, SystemTime>,
+    /// Why the account did not work for the URL yt-dlp ran on (R8), shown on its links.
+    /// shortcut: in memory only, so the note is gone after a restart; store it if users miss it.
+    pub(super) login_failures: HashMap<Url, CookieProblem>,
+    /// `None`: the home folder is unknown, so browser cookies cannot be found.
+    home: Option<PathBuf>,
+    checked: mpsc::UnboundedSender<accounts::Checked>,
 }
 
 /// 0 = unlimited.
@@ -176,6 +191,7 @@ pub(super) async fn spawn(parts: Parts) -> Core {
     // Small: Click'n'Load answers 503 when the core falls behind.
     let (cnl_links, cnl_rx) = mpsc::channel(16);
     let (tool_reports, tool_rx) = mpsc::unbounded_channel();
+    let (checked, checked_rx) = mpsc::unbounded_channel();
     let (scheduler, download_rx) = Scheduler::new(
         parts.registry.clone(),
         limits(&parts.settings),
@@ -229,6 +245,11 @@ pub(super) async fn spawn(parts: Parts) -> Core {
         components: parts.components,
         ytdlp: None,
         tool_reports,
+        accounts: AccountStates::new(),
+        checking: HashMap::new(),
+        login_failures: HashMap::new(),
+        home: parts.home,
+        checked,
     };
     if actor.settings.click_n_load {
         actor.start_cnl().await;
@@ -242,6 +263,8 @@ pub(super) async fn spawn(parts: Parts) -> Core {
         flushed: flushed_rx,
         processed: processed_rx,
         tools: tool_rx,
+        account_uses: parts.account_uses,
+        checked: checked_rx,
     };
     let task = tokio::spawn(actor.run(receivers));
     Core {
@@ -261,6 +284,8 @@ struct Receivers {
     flushed: mpsc::UnboundedReceiver<Flushed>,
     processed: mpsc::UnboundedReceiver<(PackageId, bool)>,
     tools: mpsc::UnboundedReceiver<Report>,
+    account_uses: mpsc::UnboundedReceiver<(Url, AccountUse)>,
+    checked: mpsc::UnboundedReceiver<accounts::Checked>,
 }
 
 impl Actor {
@@ -294,6 +319,10 @@ impl Actor {
                 _ = progress.tick(), if publishing => self.publish(),
                 _ = flush.tick() => self.flush(),
                 Some(report) = receivers.tools.recv() => self.on_tool_report(report).await,
+                Some((url, used)) = receivers.account_uses.recv() => {
+                    self.on_account_use(&url, used);
+                }
+                Some(checked) = receivers.checked.recv() => self.on_checked(checked),
                 _ = tool_check.tick() => {
                     if tools::release_check_due(&self.settings, tools::unix_now()) {
                         self.run_tools(Job::Check { requested: false });
@@ -377,6 +406,12 @@ impl Actor {
             Command::SetSettings(settings) => self.apply_settings(*settings).await,
             Command::InstallYtDlp => self.run_tools(Job::Install),
             Command::CheckToolUpdates => self.run_tools(Job::Check { requested: true }),
+            Command::AddAccount { id, site, input } => self.add_account(id, &site, input).await,
+            Command::RemoveAccount(id) => self.remove_account(id).await,
+            Command::MoveAccount { id, up } => self.move_account(id, up).await,
+            Command::EnableAccount { id, enabled } => self.enable_account(id, enabled).await,
+            Command::CheckAccount(id) => self.check_account(id),
+            Command::CheckAllAccounts => self.check_enabled_accounts(),
         }
         self.changed = true;
     }
@@ -835,6 +870,12 @@ impl Actor {
                 left.insert(package_id);
             }
         }
+        for link in &removed {
+            self.login_failures.remove(&link.item.source_url);
+            if let Some((url, _)) = snapshot::ytdlp_transfer(link) {
+                self.login_failures.remove(url);
+            }
+        }
         let registry = self.registry.clone();
         let cleanup = tokio::task::spawn_blocking(move || {
             remove_link_files(&removed, delete_files, &registry);
@@ -851,6 +892,8 @@ impl Actor {
     async fn apply_settings(&mut self, mut settings: Settings) {
         // The core's own bookkeeping, not a user choice: the sender's copy may be older.
         settings.ytdlp_release_checked = self.settings.ytdlp_release_checked;
+        // Changed only by the account commands, so an older copy cannot undo one.
+        settings.accounts = self.settings.accounts.clone();
         if builds_differ(&self.settings, &settings) {
             self.rebuild(&settings).await;
         }
@@ -912,7 +955,9 @@ impl Actor {
             pipeline,
             registry,
             chain,
-        }) = self.components.assemble(settings, self.ytdlp.clone())
+        }) = self
+            .components
+            .assemble(settings, self.ytdlp.clone(), &self.accounts)
         {
             self.pipeline = Arc::new(pipeline);
             self.scheduler.set_registry(registry.clone());

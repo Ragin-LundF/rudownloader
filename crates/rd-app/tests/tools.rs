@@ -281,6 +281,7 @@ async fn a_stored_queued_yt_dlp_download_resumes_with_yt_dlp_after_the_hold() {
                 transfer: Transfer::YtDlp {
                     url,
                     format: "best".to_owned(),
+                    account: None,
                 },
                 height: None,
                 bitrate: None,

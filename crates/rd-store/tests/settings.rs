@@ -106,3 +106,48 @@ fn accounts_load_from_toml_and_ignore_fields_of_newer_versions() {
         }
     );
 }
+
+#[test]
+fn accounts_with_an_unknown_browser_or_source_type_load_and_save_back_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        "max_parallel_downloads = 7\n\
+         [[accounts]]\n\
+         id = \"6f1c2b9e-3a4d-4e5f-8a7b-1c2d3e4f5a6b\"\n\
+         site = \"youtube\"\n\
+         enabled = true\n\
+         source = { type = \"browser\", browser = \"opera\", profile = \"Default\" }\n\
+         [[accounts]]\n\
+         id = \"7f1c2b9e-3a4d-4e5f-8a7b-1c2d3e4f5a6b\"\n\
+         site = \"youtube\"\n\
+         enabled = true\n\
+         source = { type = \"passkey\", vault = \"x\" }\n",
+    )
+    .unwrap();
+
+    let settings = load_settings(&path).unwrap();
+
+    assert_eq!(settings.max_parallel_downloads, 7);
+    assert_eq!(
+        settings.accounts[0].source,
+        AccountSource::Browser {
+            browser: Browser::Unknown("opera".to_owned()),
+            profile: Some("Default".to_owned())
+        }
+    );
+    assert!(matches!(
+        settings.accounts[1].source,
+        AccountSource::Other(_)
+    ));
+
+    save_settings(&path, &settings).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("\"opera\""), "{saved}");
+    assert!(
+        saved.contains("\"passkey\"") && saved.contains("vault"),
+        "{saved}"
+    );
+    assert_eq!(load_settings(&path).unwrap().accounts, settings.accounts);
+}

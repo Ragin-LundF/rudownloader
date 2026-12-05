@@ -8,6 +8,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rd_core::{AccountId, Browser, Site};
@@ -33,8 +34,13 @@ enum Kind {
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("invalid browser profile name")]
-pub struct InvalidProfile;
+pub enum InvalidBrowser {
+    #[error("invalid browser profile name")]
+    Profile,
+    /// A browser this version does not know (settings from a newer version).
+    #[error("unknown browser")]
+    Unknown,
+}
 
 /// What a run did with an account, for the caller to remember the account on the link or to mark
 /// it `bad` with a note (R8).
@@ -48,6 +54,9 @@ pub enum AccountUse {
         problem: CookieProblem,
     },
 }
+
+/// Told what a run did with an account, with the URL yt-dlp ran on; set by the composition root.
+pub type AccountCallback = Arc<dyn Fn(&Url, AccountUse) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CookieProblem {
@@ -65,17 +74,21 @@ pub enum CookieProblem {
 
 impl CookieSource {
     /// `profile` becomes part of yt-dlp's `BROWSER[:PROFILE]` argument, so characters with a meaning
-    /// there (`:` `+`, `/` = a path), control characters and a leading `-` are refused.
+    /// there (`:` `+`, `/` = a path), control characters and a leading `-` are refused. An account
+    /// with an unknown browser is refused too: the caller skips it.
     pub fn browser(
         account: AccountId,
         site: &'static Site,
         browser: Browser,
         profile: Option<String>,
-    ) -> Result<Self, InvalidProfile> {
+    ) -> Result<Self, InvalidBrowser> {
+        if matches!(browser, Browser::Unknown(_)) {
+            return Err(InvalidBrowser::Unknown);
+        }
         if let Some(name) = &profile {
             let refused = |c: char| matches!(c, ':' | '+' | '/') || c.is_control();
             if name.is_empty() || name.starts_with('-') || name.contains(refused) {
-                return Err(InvalidProfile);
+                return Err(InvalidBrowser::Profile);
             }
         }
         Ok(Self {
@@ -99,10 +112,17 @@ impl CookieSource {
             .is_some_and(|host| self.site.matches_host(host))
     }
 
-    fn prepare(&self) -> io::Result<RunCookies> {
+    pub(crate) fn browser_kind(&self) -> Option<&Browser> {
+        match &self.kind {
+            Kind::Browser { browser, .. } => Some(browser),
+            Kind::File(_) => None,
+        }
+    }
+
+    pub(crate) fn prepare(&self) -> io::Result<RunCookies> {
         match &self.kind {
             Kind::Browser { browser, profile } => {
-                let mut value = browser_name(*browser).to_owned();
+                let mut value = browser.name().to_owned();
                 if let Some(profile) = profile {
                     value = format!("{value}:{profile}");
                 }
@@ -125,8 +145,8 @@ impl CookieSource {
 /// Profile names and file paths are not secrets but personal; logs need neither.
 impl fmt::Debug for CookieSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self.kind {
-            Kind::Browser { browser, .. } => browser_name(browser),
+        let kind = match &self.kind {
+            Kind::Browser { browser, .. } => browser.name(),
             Kind::File(_) => "file",
         };
         f.debug_struct("CookieSource")
@@ -137,19 +157,9 @@ impl fmt::Debug for CookieSource {
     }
 }
 
-fn browser_name(browser: Browser) -> &'static str {
-    match browser {
-        Browser::Chrome => "chrome",
-        Browser::Brave => "brave",
-        Browser::Edge => "edge",
-        Browser::Firefox => "firefox",
-        Browser::Safari => "safari",
-    }
-}
-
 /// yt-dlp arguments for one run; a cookie-file copy lives as long as this value (also on cancel).
-struct RunCookies {
-    args: Vec<OsString>,
+pub(crate) struct RunCookies {
+    pub(crate) args: Vec<OsString>,
     _copy: Option<TempCopy>,
 }
 
@@ -163,11 +173,7 @@ impl TempCopy {
             return Err(ErrorKind::InvalidInput.into());
         };
         let tmp = folder.join("tmp");
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&tmp)?;
+        create_private_dir(&tmp)?;
         let mut source = File::open(master)?;
         loop {
             let mut file_name = name.to_owned();
@@ -198,8 +204,40 @@ impl Drop for TempCopy {
     }
 }
 
+/// Creates `dir` (and missing parents) with mode 0700. An existing one must be a real folder, not a
+/// symlink, owned by this user; it is set to 0700 before anything is written into it. Shared with
+/// rd-app's account store.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    let metadata = fs::symlink_metadata(dir)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::other(
+            "the accounts folder is a symlink or not a folder",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getuid has no preconditions and never fails.
+        if metadata.uid() != unsafe { libc::getuid() } {
+            return Err(io::Error::other(
+                "the accounts folder belongs to another user",
+            ));
+        }
+        if metadata.mode() & 0o777 != 0o700 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 /// Runs `attempt` (one yt-dlp run with the given cookie arguments, returning its result and raw
-/// stderr) as Q-327 says. `remembered` is an account the link needed before: it is used at once.
+/// stderr) as Q-327 says. `remembered` is an account the link needed before: it is used at once,
+/// and a run that fails because of it is repeated once without cookies (R8).
 pub(crate) async fn run_with_cookies<T, E, F, Fut>(
     sources: &[CookieSource],
     url: &Url,
@@ -212,59 +250,63 @@ where
 {
     let mut usable = sources.iter().filter(|source| source.covers(url));
     if let Some(source) = remembered.and_then(|id| usable.clone().find(|s| s.account == id)) {
-        if let Some(done) = run_with(source, &attempt).await {
-            return done;
-        }
-        return (
-            attempt(Vec::new()).await.0,
-            failed(source, CookieProblem::Unreadable),
-        );
+        return match run_with(source, &attempt).await {
+            (Some(result), account_use) if worked(&result, account_use) => {
+                (result, Some(account_use))
+            }
+            (_, account_use) => (attempt(Vec::new()).await.0, Some(account_use)),
+        };
     }
-    let (result, stderr) = attempt(Vec::new()).await;
-    if result.is_ok() || !needs_login(&String::from_utf8_lossy(&stderr)) {
-        return (result, None);
+    let (first, stderr) = attempt(Vec::new()).await;
+    if first.is_ok() || !needs_login(&String::from_utf8_lossy(&stderr)) {
+        return (first, None);
     }
     let Some(source) = usable.next() else {
-        return (result, None);
+        return (first, None);
     };
-    run_with(source, &attempt)
-        .await
-        .unwrap_or_else(|| (result, failed(source, CookieProblem::Unreadable)))
+    match run_with(source, &attempt).await {
+        (Some(retry), account_use) if worked(&retry, account_use) => (retry, Some(account_use)),
+        // The first run's "login needed" says more than the retry's cookie error.
+        (_, account_use) => (first, Some(account_use)),
+    }
 }
 
-/// One run with `source`; `None` when its cookie file cannot be copied.
+/// A result to keep: a success (even with rejected cookies), or a failure the account did not cause.
+fn worked<T, E>(result: &Result<T, E>, account_use: AccountUse) -> bool {
+    result.is_ok() || matches!(account_use, AccountUse::Used(_))
+}
+
+/// One run with `source`; no result when its cookie file cannot be copied.
 async fn run_with<T, E, F, Fut>(
     source: &CookieSource,
     attempt: &F,
-) -> Option<(Result<T, E>, Option<AccountUse>)>
+) -> (Option<Result<T, E>>, AccountUse)
 where
     F: Fn(Vec<OsString>) -> Fut,
     Fut: Future<Output = (Result<T, E>, Vec<u8>)>,
 {
-    let cookies = source.prepare().ok()?;
+    let Ok(cookies) = source.prepare() else {
+        return (None, failed(source, CookieProblem::Unreadable));
+    };
     let (result, stderr) = attempt(cookies.args.clone()).await;
     drop(cookies);
-    let stderr = String::from_utf8_lossy(&stderr);
-    let problem = cookie_problem(&stderr).or_else(|| {
-        (result.is_err() && needs_login(&stderr)).then_some(CookieProblem::NotSignedIn)
-    });
-    let used = match problem {
+    let account_use = match cookie_problem(&String::from_utf8_lossy(&stderr), result.is_err()) {
         Some(problem) => failed(source, problem),
-        None => Some(AccountUse::Used(source.account)),
+        None => AccountUse::Used(source.account),
     };
-    Some((result, used))
+    (Some(result), account_use)
 }
 
-fn failed(source: &CookieSource, problem: CookieProblem) -> Option<AccountUse> {
-    Some(AccountUse::Failed {
+fn failed(source: &CookieSource, problem: CookieProblem) -> AccountUse {
+    AccountUse::Failed {
         account: source.account,
         problem,
-    })
+    }
 }
 
 /// Y1 (yt-dlp 2026.11.23): sign-in reasons get the authentication hint appended; login-only
 /// extractors say "Login details are needed"; members-only videos carry YouTube's own reason.
-fn needs_login(stderr: &str) -> bool {
+pub(crate) fn needs_login(stderr: &str) -> bool {
     stderr
         .lines()
         .filter(|line| line.starts_with("ERROR:"))
@@ -277,17 +319,36 @@ fn needs_login(stderr: &str) -> bool {
         })
 }
 
-/// Y1 wording of cookie read and rejection problems (warnings and errors).
-fn cookie_problem(stderr: &str) -> Option<CookieProblem> {
-    let text = stderr.to_lowercase();
-    if text.contains("account cookies are no longer valid") {
+/// Y1 wording of cookie read and rejection problems (warnings and errors), line by line. A failed
+/// run with any other cookie `ERROR:` line never counts as a working account.
+pub(crate) fn cookie_problem(stderr: &str, run_failed: bool) -> Option<CookieProblem> {
+    let lines: Vec<String> = stderr.lines().map(str::to_lowercase).collect();
+    let any = |matches: &dyn Fn(&str) -> bool| lines.iter().any(|line| matches(line));
+    if any(&|line| line.contains("account cookies are no longer valid")) {
         Some(CookieProblem::Rejected)
-    } else if text.contains("cannot decrypt") || text.contains("find-generic-password failed") {
+    } else if any(&|line| {
+        line.contains("cannot decrypt") || line.contains("find-generic-password failed")
+    }) {
         Some(CookieProblem::CannotDecrypt)
-    } else if text.contains("cookies database") && text.contains("not found")
-        || text.contains("could not find") && text.contains("cookies database")
-    {
+    } else if any(&|line| {
+        line.contains("cookies database")
+            && (line.contains("not found") || line.contains("could not find"))
+    }) {
         Some(CookieProblem::NotFound)
+    } else if any(&|line| {
+        // Safari without Full Disk Access names its Cookies.binarycookies; a bare EPERM may be the download folder.
+        line.contains("operation not permitted") && line.contains("cookie")
+            || line.contains("failed to load cookies")
+            || line.contains("does not look like a netscape format cookies file")
+            || line.contains("cookies file must be netscape formatted")
+    }) {
+        Some(CookieProblem::Unreadable)
+    } else if !run_failed {
+        None
+    } else if needs_login(stderr) {
+        Some(CookieProblem::NotSignedIn)
+    } else if any(&|line| line.starts_with("error:") && line.contains("cookie")) {
+        Some(CookieProblem::Unreadable)
     } else {
         None
     }
@@ -312,9 +373,19 @@ mod tests {
             )
         };
         for bad in ["-v", "a:b", "a+gnome", "../x", "a\nb", ""] {
-            assert_eq!(browser(bad).err(), Some(InvalidProfile), "{bad:?}");
+            assert_eq!(browser(bad).err(), Some(InvalidBrowser::Profile), "{bad:?}");
         }
         assert!(browser("Profile 1").is_ok());
+        assert_eq!(
+            CookieSource::browser(
+                AccountId::generate(),
+                youtube(),
+                Browser::Unknown("opera".to_owned()),
+                None
+            )
+            .err(),
+            Some(InvalidBrowser::Unknown)
+        );
         assert!(browser("Default-2").is_ok());
     }
 
@@ -350,10 +421,38 @@ mod tests {
                 "ERROR: custom safari cookies database not found",
                 Some(CookieProblem::NotFound),
             ),
+            (
+                "ERROR: [Errno 1] Operation not permitted: '/x/Cookies/Cookies.binarycookies'",
+                Some(CookieProblem::Unreadable),
+            ),
+            (
+                "ERROR: '/x/tmp/a-0' does not look like a Netscape format cookies file",
+                Some(CookieProblem::Unreadable),
+            ),
+            (
+                "ERROR: Cookies file must be Netscape formatted, not JSON",
+                Some(CookieProblem::Unreadable),
+            ),
+            (
+                "ERROR: failed to load cookies",
+                Some(CookieProblem::Unreadable),
+            ),
+            (
+                "ERROR: some new cookie read failure",
+                Some(CookieProblem::Unreadable),
+            ),
+            (
+                "ERROR: unable to open for writing: [Errno 1] Operation not permitted: '/x/v.mp4'",
+                None,
+            ),
+            (
+                "WARNING: custom safari cookies database\nWARNING: file not found",
+                None,
+            ),
             ("ERROR: Requested format is not available", None),
         ];
         for (stderr, expected) in cases {
-            assert_eq!(cookie_problem(stderr), expected, "{stderr}");
+            assert_eq!(cookie_problem(stderr, true), expected, "{stderr}");
         }
     }
 }

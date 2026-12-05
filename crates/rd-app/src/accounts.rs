@@ -2,12 +2,56 @@
 //! rd-ytdlp makes the short-lived per-run copies in `<data>/accounts/tmp`, because yt-dlp rewrites
 //! the file it reads; start-up removes the ones a crash left.
 //! Cookie content is never logged, kept in memory longer than a copy needs, or put into an error.
+//! Also the accounts' runtime state, which lives in memory only (R1).
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use rd_core::{AccountId, Site};
+use rd_ytdlp::{CheckProblem, create_private_dir};
+
+/// The last check or use of an account: `Ok` or `bad` with its reason. An account without an entry
+/// is unchecked. Set from `rd_ytdlp::check_account` and from `AccountUse::Failed`
+/// (`CheckProblem::Cookies`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountState {
+    pub result: Result<(), CheckProblem>,
+    pub checked_at: SystemTime,
+}
+
+impl AccountState {
+    /// Not usable until checked again (Q-320). A result that [`proves_nothing`] keeps it in use.
+    pub fn is_bad(&self) -> bool {
+        self.result.is_err() && !proves_nothing(self.result)
+    }
+}
+
+/// yt-dlp failing for another reason than the account (no network, a timeout, not installed yet)
+/// says nothing about the account.
+pub fn proves_nothing(result: Result<(), CheckProblem>) -> bool {
+    matches!(
+        result,
+        Err(CheckProblem::Failed | CheckProblem::TimedOut | CheckProblem::YtDlpMissing)
+    )
+}
+
+pub type AccountStates = HashMap<AccountId, AccountState>;
+
+/// Opens the Full Disk Access pane of System Settings, for a Safari account (R10).
+#[cfg(target_os = "macos")]
+pub fn open_full_disk_access_settings() -> io::Result<()> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(rd_ytdlp::FULL_DISK_ACCESS_SETTINGS)
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("System Settings could not be opened"))
+    }
+}
 
 /// Larger files are no browser cookie export.
 const MAX_COOKIE_FILE: u64 = 16 * 1024 * 1024;
@@ -22,6 +66,7 @@ pub enum ImportError {
     Io(#[from] io::Error),
 }
 
+#[derive(Clone)]
 pub struct CookieStore {
     dir: PathBuf,
 }
@@ -36,6 +81,10 @@ impl CookieStore {
     /// Validates `original` and copies it to the account's master file (0600, folder 0700). The
     /// original is only read.
     pub fn import(&self, id: AccountId, site: &Site, original: &Path) -> Result<(), ImportError> {
+        // Checked before opening: opening a FIFO would block.
+        if !fs::metadata(original)?.is_file() {
+            return Err(ImportError::NotCookieFile);
+        }
         let mut content = Vec::new();
         File::open(original)?
             .take(MAX_COOKIE_FILE + 1)
@@ -60,8 +109,11 @@ impl CookieStore {
 
     /// Removes per-run copies a crash left behind; call at start-up, before any run. rd-ytdlp
     /// makes them in `tmp/` beside the master (`CookieSource::file`).
-    pub fn remove_temp_copies(&self) {
-        let _ = fs::remove_dir_all(self.dir.join("tmp"));
+    pub fn remove_temp_copies(&self) -> io::Result<()> {
+        match fs::remove_dir_all(self.dir.join("tmp")) {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// The account's master file, for `rd_ytdlp::CookieSource::file`.
@@ -93,15 +145,6 @@ fn check_cookie_file(text: &str, site: &Site) -> Result<(), ImportError> {
     }
 }
 
-/// Created with mode 0700 (no chmod afterwards); an existing folder is used as it is.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
-}
-
 /// A new file (never an existing one or a symlink's target), created with mode 0600. A file it
 /// created but could not fill is removed again.
 fn write_private(path: &Path, content: &mut impl Read) -> io::Result<()> {
@@ -121,8 +164,6 @@ fn write_private(path: &Path, content: &mut impl Read) -> io::Result<()> {
 #[cfg(unix)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-
-    use rd_core::{Account, AccountSource};
 
     use super::*;
 
@@ -223,36 +264,9 @@ mod tests {
         fs::create_dir(&tmp).unwrap();
         fs::write(tmp.join("left.cookies.txt-0"), MARKER).unwrap();
 
-        store.remove_temp_copies();
+        store.remove_temp_copies().unwrap();
 
         assert!(!tmp.exists());
         assert!(store.master(id).exists());
-    }
-
-    #[test]
-    fn debug_of_an_imported_account_shows_no_cookie_content() {
-        let data = tempfile::tempdir().unwrap();
-        let store = CookieStore::in_dir(data.path());
-        let id = AccountId::generate();
-        store
-            .import(
-                id,
-                youtube(),
-                &cookie_file(data.path(), &netscape(".youtube.com")),
-            )
-            .unwrap();
-        let account = Account {
-            id,
-            site: "youtube".to_owned(),
-            enabled: true,
-            source: AccountSource::CookieFile {
-                file_name: "picked.txt".to_owned(),
-            },
-            label: None,
-        };
-
-        let debug = format!("{account:?}");
-
-        assert!(!debug.contains(MARKER));
     }
 }

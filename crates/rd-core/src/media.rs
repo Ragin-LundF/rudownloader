@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::AccountId;
+
 /// Result of one extractor run (02 B2).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resolved {
@@ -68,6 +70,9 @@ pub enum Transfer {
     YtDlp {
         url: Url,
         format: String,
+        /// The site account the link needed (04 Q-327): its cookies are passed from the first run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountId>,
     },
     /// Any other protocol: a plugin's own transfer, or one stored by a newer version.
     /// Keeps all fields, so a load → save round trip loses nothing.
@@ -131,6 +136,14 @@ mod tests {
     }
 
     #[test]
+    fn yt_dlp_transfers_stored_before_accounts_still_load_and_save_unchanged() {
+        let json = r#"{"protocol":"yt-dlp","url":"https://youtu.be/a","format":"18"}"#;
+        let transfer: Transfer = serde_json::from_str(json).unwrap();
+        assert!(matches!(transfer, Transfer::YtDlp { account: None, .. }));
+        assert_eq!(serde_json::to_string(&transfer).unwrap(), json);
+    }
+
+    #[test]
     fn known_protocols_match_the_variants() {
         let url = Url::parse("https://example.com/a").unwrap();
         let http = Transfer::Http { url: url.clone() };
@@ -152,6 +165,7 @@ mod tests {
             Transfer::YtDlp {
                 url,
                 format: String::new(),
+                account: None,
             },
         ];
         let keys: Vec<&str> = variants.iter().map(Transfer::protocol).collect();

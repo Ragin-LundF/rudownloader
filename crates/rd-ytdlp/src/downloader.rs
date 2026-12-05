@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use rd_core::plugin::{DownloadCtx, DownloadError, DownloadOutcome, Downloader};
-use rd_core::{AccountId, FileExistsPolicy, Transfer};
+use rd_core::{FileExistsPolicy, Transfer};
 use rd_net::RateLimiter;
 use rd_net::transfer::place_file;
 use tokio::fs;
@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 use url::Url;
 
-use crate::cookies::{AccountUse, CookieSource, run_with_cookies};
+use crate::cookies::{AccountCallback, AccountUse, CookieSource, run_with_cookies};
 use crate::tool::{ProcessGroup, YtDlp, stderr_tail};
 
 const PROGRESS_PREFIX: &str = "rdprog ";
@@ -38,6 +38,7 @@ pub struct YtDlpDownloader {
     ffmpeg_path: Option<PathBuf>,
     limiter: Arc<RateLimiter>,
     cookies: Vec<CookieSource>,
+    on_account_use: Option<AccountCallback>,
 }
 
 impl YtDlpDownloader {
@@ -49,6 +50,7 @@ impl YtDlpDownloader {
             ffmpeg_path,
             limiter: Arc::new(RateLimiter::new(0)),
             cookies: Vec::new(),
+            on_account_use: None,
         }
     }
 
@@ -78,26 +80,42 @@ impl Downloader for YtDlpDownloader {
         transfer: &Transfer,
         ctx: &DownloadCtx,
     ) -> Result<DownloadOutcome, DownloadError> {
-        self.download_with_account(transfer, ctx, None).await.0
+        let (result, used) = self.download_with_account(transfer, ctx).await;
+        if let (Some(used), Some(callback), Transfer::YtDlp { url, .. }) =
+            (used, &self.on_account_use, transfer)
+        {
+            callback(url, used);
+        }
+        result
     }
 }
 
 impl YtDlpDownloader {
-    /// Accounts in the user's order (04 R5).
-    pub fn with_cookies(mut self, cookies: Vec<CookieSource>) -> Self {
+    /// Accounts in the user's order (04 R5). `on_account_use` hears what each
+    /// [`Downloader::download`] did with an account.
+    pub fn with_cookies(
+        mut self,
+        cookies: Vec<CookieSource>,
+        on_account_use: AccountCallback,
+    ) -> Self {
         self.cookies = cookies;
+        self.on_account_use = Some(on_account_use);
         self
     }
 
-    /// [`Downloader::download`] that also says whether the link needed an account (Q-327).
-    /// `remembered` is the account the link needed before: its cookies are passed from the start.
+    /// [`Downloader::download`] that also says whether the link needed an account (Q-327). The
+    /// account the transfer remembers gets its cookies from the start.
     pub async fn download_with_account(
         &self,
         transfer: &Transfer,
         ctx: &DownloadCtx,
-        remembered: Option<AccountId>,
     ) -> (Result<DownloadOutcome, DownloadError>, Option<AccountUse>) {
-        let Transfer::YtDlp { url, format } = transfer else {
+        let Transfer::YtDlp {
+            url,
+            format,
+            account: remembered,
+        } = transfer
+        else {
             return (
                 Err(DownloadError::Unsupported(transfer.protocol().to_owned())),
                 None,
@@ -125,7 +143,7 @@ impl YtDlpDownloader {
         if let Err(error) = fs::create_dir_all(&work).await {
             return (Err(error.into()), None);
         }
-        let (finished, used) = run_with_cookies(&self.cookies, url, remembered, |cookies| {
+        let (finished, used) = run_with_cookies(&self.cookies, url, *remembered, |cookies| {
             self.run(url, format, &work, ctx, cookies)
         })
         .await;

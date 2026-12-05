@@ -50,17 +50,57 @@ pub enum AccountSource {
     /// An imported cookies.txt; the copy lives in the app's accounts folder under the account id.
     /// `file_name` is the picked file's name, for display only.
     CookieFile { file_name: String },
+    /// A source type from a newer version, kept as read so saving writes it back unchanged; such
+    /// accounts are skipped, so the app still starts.
+    #[serde(untagged)]
+    Other(toml::Value),
 }
 
 /// The browsers offered in v1 (Q-325); the serialised names are yt-dlp's browser names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Browser {
     Chrome,
     Brave,
     Edge,
     Firefox,
     Safari,
+    /// A browser from a newer version, with its name as read; such accounts are skipped, so the
+    /// app still starts.
+    Unknown(String),
+}
+
+impl Browser {
+    /// yt-dlp's name of the browser.
+    pub fn name(&self) -> &str {
+        match self {
+            Browser::Chrome => "chrome",
+            Browser::Brave => "brave",
+            Browser::Edge => "edge",
+            Browser::Firefox => "firefox",
+            Browser::Safari => "safari",
+            Browser::Unknown(name) => name,
+        }
+    }
+}
+
+impl Serialize for Browser {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for Browser {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Ok(match name.as_str() {
+            "chrome" => Browser::Chrome,
+            "brave" => Browser::Brave,
+            "edge" => Browser::Edge,
+            "firefox" => Browser::Firefox,
+            "safari" => Browser::Safari,
+            _ => Browser::Unknown(name),
+        })
+    }
 }
 
 /// A site accounts can be added for. Adding a site = one row in [`SITES`] plus its check.

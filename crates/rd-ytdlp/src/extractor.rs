@@ -1,11 +1,11 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rd_core::Resolved;
 use rd_core::plugin::{ExtractError, Extractor, ResolveCtx};
+use rd_core::{Resolved, Transfer};
 use url::Url;
 
-use crate::cookies::{AccountUse, CookieSource, run_with_cookies};
+use crate::cookies::{AccountCallback, AccountUse, CookieSource, run_with_cookies};
 use crate::formats::{Info, resolved};
 use crate::tool::{YtDlp, YtDlpError, stderr_tail};
 
@@ -41,6 +41,7 @@ pub struct YtDlpExtractor {
     /// The fallback leaves known hosts alone: the `hosts` instance already ran yt-dlp for them.
     skip_known_hosts: bool,
     cookies: Vec<CookieSource>,
+    on_account_use: Option<AccountCallback>,
 }
 
 impl YtDlpExtractor {
@@ -52,13 +53,20 @@ impl YtDlpExtractor {
             priority: -50,
             skip_known_hosts: false,
             cookies: Vec::new(),
+            on_account_use: None,
         }
     }
 
     /// Accounts in the user's order, for the [`Self::hosts`] instance only: the fallback never runs
     /// yt-dlp for an account's site (all are known hosts), so it never passes cookies.
-    pub fn with_cookies(mut self, cookies: Vec<CookieSource>) -> Self {
+    /// `on_account_use` hears what each [`Extractor::resolve`] did with an account.
+    pub fn with_cookies(
+        mut self,
+        cookies: Vec<CookieSource>,
+        on_account_use: AccountCallback,
+    ) -> Self {
         self.cookies = cookies;
+        self.on_account_use = Some(on_account_use);
         self
     }
 
@@ -70,6 +78,7 @@ impl YtDlpExtractor {
             priority: -200,
             skip_known_hosts: true,
             cookies: Vec::new(),
+            on_account_use: None,
         }
     }
 }
@@ -93,12 +102,17 @@ impl Extractor for YtDlpExtractor {
     }
 
     async fn resolve(&self, url: &Url, ctx: &ResolveCtx) -> Result<Resolved, ExtractError> {
-        self.resolve_with_account(url, ctx).await.0
+        let (result, used) = self.resolve_with_account(url, ctx).await;
+        if let (Some(used), Some(callback)) = (used, &self.on_account_use) {
+            callback(url, used);
+        }
+        result
     }
 }
 
 impl YtDlpExtractor {
-    /// [`Extractor::resolve`] that also says whether the link needed an account (Q-327).
+    /// [`Extractor::resolve`] that also says whether the link needed an account (Q-327). The
+    /// account that worked is remembered in the items' transfers, so their downloads use it at once.
     pub async fn resolve_with_account(
         &self,
         url: &Url,
@@ -135,9 +149,23 @@ impl YtDlpExtractor {
                 serde_json::from_slice::<Info>(&stdout)
                     .map_err(|error| ExtractError::Parse(error.to_string()))
             })
-            .and_then(|info| resolved(info, url, ctx.settings.preferred_video_quality));
+            .and_then(|info| resolved(info, url, ctx.settings.preferred_video_quality))
+            .map(|found| remember(found, used));
         (result, used)
     }
+}
+
+fn remember(mut found: Resolved, used: Option<AccountUse>) -> Resolved {
+    let (Some(AccountUse::Used(id)), Resolved::Items(items)) = (used, &mut found) else {
+        return found;
+    };
+    let transfers = items.iter_mut().flat_map(|item| &mut item.variants);
+    for variant in transfers {
+        if let Transfer::YtDlp { account, .. } = &mut variant.transfer {
+            *account = Some(id);
+        }
+    }
+    found
 }
 
 fn is_known_host(url: &Url) -> bool {

@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rd_core::Settings;
 use rd_core::plugin::Downloader;
 use rd_core::plugin::{
     DownloaderRegistry, Extractor, ExtractorRegistry, PostProcessor, PostProcessorChain,
 };
+use rd_core::{Account, AccountSource, Settings, Site};
 use rd_engine::HttpDownloader;
 use rd_extract::{
     GenericExtractor, MagentaMusikExtractor, PageScanExtractor, Pipeline, PipelineLimits,
@@ -24,10 +24,12 @@ use rd_store::{
     migrate_plain_passwords, plain_passwords, save_settings,
 };
 use rd_unpack::{ExtractOptions, ExtractPostProcessor};
-use rd_ytdlp::{Releases, YtDlp, YtDlpDownloader, YtDlpExtractor};
+use rd_ytdlp::{AccountCallback, CookieSource, Releases, YtDlp, YtDlpDownloader, YtDlpExtractor};
+use tokio::sync::mpsc;
 
 use super::Core;
 use super::actor::{self, Parts};
+use crate::accounts::{AccountStates, CookieStore};
 use crate::tools::ToolSetup;
 
 /// Where the core keeps its data, plus extensions to register next to the built-in ones.
@@ -42,12 +44,17 @@ pub struct CoreConfig {
     pub releases: Releases,
     /// The archive password list (R25); the OS keychain outside tests (Q12).
     pub passwords: Arc<dyn PasswordStore>,
+    /// Imported cookie files of site accounts (04 R3).
+    pub cookies: CookieStore,
+    /// The user's home folder, where the browsers keep their cookies (account checks, 04 R7).
+    /// `None` when unknown: browser accounts then cannot be checked.
+    pub home: Option<PathBuf>,
     pub plugins: Plugins,
 }
 
 impl CoreConfig {
-    /// `settings.toml`, `downloads.db` and `tools/` in `data_dir`, the default Click'n'Load port, yt-dlp
-    /// releases from GitHub, passwords in the keychain, no extra plugins.
+    /// `settings.toml`, `downloads.db`, `tools/` and `accounts/` in `data_dir`, the default Click'n'Load
+    /// port, yt-dlp releases from GitHub, passwords in the keychain, no extra plugins.
     pub fn in_dir(data_dir: &Path) -> Self {
         Self {
             settings_file: data_dir.join("settings.toml"),
@@ -56,6 +63,8 @@ impl CoreConfig {
             tools_dir: data_dir.join("tools"),
             releases: Releases::github(),
             passwords: Arc::new(KeychainPasswords::new("RuDownloader")),
+            cookies: CookieStore::in_dir(data_dir),
+            home: std::env::home_dir(),
             plugins: Plugins::default(),
         }
     }
@@ -99,6 +108,10 @@ pub async fn build_core(config: CoreConfig) -> Result<Core, CoreError> {
             eprintln!("RuDownloader: archive passwords not moved to the keychain: {error}")
         }
     }
+    // Before any yt-dlp run can make a new copy.
+    if let Err(error) = config.cookies.remove_temp_copies() {
+        eprintln!("RuDownloader: leftover cookie copies not removed: {error}");
+    }
     let store = Store::open(&config.database)?;
     let packages = store.load_packages()?;
     let post_processed = store.post_processed()?;
@@ -110,18 +123,25 @@ pub async fn build_core(config: CoreConfig) -> Result<Core, CoreError> {
         ytdlp_path: settings.ytdlp_path.clone(),
         ffmpeg_path: settings.ffmpeg_path.clone(),
     };
+    // yt-dlp runs report account use from the pipeline's and the scheduler's tasks.
+    let (account_used, account_uses) = mpsc::unbounded_channel();
     let components = Components {
         clients,
         limiter: Arc::clone(&limiter),
         plugins: config.plugins,
         passwords: config.passwords,
+        cookies: config.cookies,
+        on_account_use: Arc::new(move |url, used| {
+            // The core stopped: nothing left to tell.
+            let _ = account_used.send((url.clone(), used));
+        }),
     };
     // Without yt-dlp: the core looks it up after the window is up (start-up NFR, T17).
     let Assembled {
         pipeline,
         registry,
         chain,
-    } = components.assemble(&settings, None)?;
+    } = components.assemble(&settings, None, &AccountStates::new())?;
     Ok(actor::spawn(Parts {
         settings,
         settings_file: config.settings_file,
@@ -135,6 +155,8 @@ pub async fn build_core(config: CoreConfig) -> Result<Core, CoreError> {
         cnl_port: config.cnl_port,
         tools,
         components,
+        account_uses,
+        home: config.home,
     })
     .await)
 }
@@ -179,6 +201,8 @@ pub(super) struct Components {
     limiter: Arc<RateLimiter>,
     plugins: Plugins,
     passwords: Arc<dyn PasswordStore>,
+    pub cookies: CookieStore,
+    on_account_use: AccountCallback,
 }
 
 /// The parts that depend on the settings.
@@ -189,18 +213,25 @@ pub(super) struct Assembled {
 }
 
 impl Components {
+    /// `accounts` are the accounts' states: `bad` ones are left out of yt-dlp's list.
     pub fn assemble(
         &self,
         settings: &Settings,
         ytdlp: Option<YtDlp>,
+        accounts: &AccountStates,
     ) -> Result<Assembled, CoreError> {
         let Plugins {
             extractors,
             downloaders,
             post_processors,
         } = self.plugins.clone();
+        let ytdlp = ytdlp.map(|ytdlp| YtDlpParts {
+            ytdlp,
+            cookies: cookie_sources(settings, accounts, &self.cookies),
+            on_account_use: Arc::clone(&self.on_account_use),
+        });
         let registry_on = |client: &Client, any_url_ytdlp: bool| {
-            let all = built_in_extractors(client, ytdlp.clone(), any_url_ytdlp)?
+            let all = built_in_extractors(client, ytdlp.as_ref(), any_url_ytdlp)?
                 .into_iter()
                 .chain(extractors.iter().cloned())
                 .collect();
@@ -269,10 +300,48 @@ impl Components {
     }
 }
 
+/// yt-dlp and what its known-hosts extractor and its downloader get for site accounts.
+struct YtDlpParts {
+    ytdlp: YtDlp,
+    cookies: Vec<CookieSource>,
+    on_account_use: AccountCallback,
+}
+
+/// The enabled accounts that are not `bad`, in the user's order (Q-320). Accounts of unknown sites
+/// or sources (settings of a newer version) are left out.
+fn cookie_sources(
+    settings: &Settings,
+    states: &AccountStates,
+    store: &CookieStore,
+) -> Vec<CookieSource> {
+    settings
+        .accounts
+        .iter()
+        .filter(|account| account.enabled)
+        .filter(|account| !states.get(&account.id).is_some_and(|state| state.is_bad()))
+        .filter_map(|account| cookie_source(account, store))
+        .collect()
+}
+
+pub(super) fn cookie_source(account: &Account, store: &CookieStore) -> Option<CookieSource> {
+    let site = Site::by_key(&account.site)?;
+    match &account.source {
+        AccountSource::Browser { browser, profile } => {
+            CookieSource::browser(account.id, site, browser.clone(), profile.clone()).ok()
+        }
+        AccountSource::CookieFile { .. } => Some(CookieSource::file(
+            account.id,
+            site,
+            store.master(account.id),
+        )),
+        AccountSource::Other(_) => None,
+    }
+}
+
 /// `any_url_ytdlp` adds yt-dlp's fallback, which tries any URL (only for the open registry).
 fn built_in_extractors(
     client: &Client,
-    ytdlp: Option<YtDlp>,
+    ytdlp: Option<&YtDlpParts>,
     any_url_ytdlp: bool,
 ) -> Result<Vec<Arc<dyn Extractor>>, CoreError> {
     let hls = Arc::new(HlsProbe::new(client.clone()));
@@ -287,10 +356,13 @@ fn built_in_extractors(
         )),
         Arc::new(PageScanExtractor::new(client.clone())),
     ];
-    if let Some(ytdlp) = ytdlp {
-        extractors.push(Arc::new(YtDlpExtractor::hosts(ytdlp.clone())));
+    if let Some(parts) = ytdlp {
+        extractors.push(Arc::new(
+            YtDlpExtractor::hosts(parts.ytdlp.clone())
+                .with_cookies(parts.cookies.clone(), Arc::clone(&parts.on_account_use)),
+        ));
         if any_url_ytdlp {
-            extractors.push(Arc::new(YtDlpExtractor::fallback(ytdlp)));
+            extractors.push(Arc::new(YtDlpExtractor::fallback(parts.ytdlp.clone())));
         }
     }
     Ok(extractors)
@@ -322,9 +394,13 @@ fn built_in_downloaders(
 
 fn ytdlp_downloader(
     settings: &Settings,
-    ytdlp: YtDlp,
+    parts: YtDlpParts,
     limiter: &Arc<RateLimiter>,
 ) -> Arc<dyn Downloader> {
     let (exists, ffmpeg) = (settings.file_exists, settings.ffmpeg_path.clone());
-    Arc::new(YtDlpDownloader::new(ytdlp, exists, ffmpeg).with_rate_limiter(Arc::clone(limiter)))
+    Arc::new(
+        YtDlpDownloader::new(parts.ytdlp, exists, ffmpeg)
+            .with_rate_limiter(Arc::clone(limiter))
+            .with_cookies(parts.cookies, parts.on_account_use),
+    )
 }

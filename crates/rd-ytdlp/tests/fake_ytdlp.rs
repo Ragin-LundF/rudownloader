@@ -52,6 +52,7 @@ fn transfer() -> Transfer {
     Transfer::YtDlp {
         url: Url::parse("https://www.youtube.com/watch?v=abc").unwrap(),
         format: "137+140".to_owned(),
+        account: None,
     }
 }
 

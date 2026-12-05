@@ -10,7 +10,9 @@
 .plan
 
 # Rust
-/target
+target/
+*.pdb
+*.dSYM/
 
 # specifications
 /specs

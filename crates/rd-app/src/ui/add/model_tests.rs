@@ -7,6 +7,7 @@ fn variant(label: &str, height: Option<u32>, container: &str, size: u64) -> Vari
         transfer: Transfer::YtDlp {
             url: "https://video.example/watch".parse().unwrap(),
             format: label.to_owned(),
+            account: None,
         },
         height,
         bitrate: Some(6_100_000),
@@ -38,6 +39,8 @@ fn video(id: i64, selected: usize, total: Option<u64>) -> LinkView {
         speed: 0,
         final_path: None,
         startable: true,
+        via_account: None,
+        login_failed: None,
     }
 }
 

@@ -354,6 +354,16 @@ fn link_row(
     row.col(|_| {});
     row.col(|ui| {
         ui.add_space(42.0);
+        if let Some((note, problem)) = super::model::account_note(link) {
+            let (icon, color) = if problem {
+                ("⚠", p.err)
+            } else {
+                ("👤", p.text3)
+            };
+            let mark = ui.add(Label::new(RichText::new(icon).size(12.0).color(color)));
+            mark.on_hover_text(&note)
+                .widget_info(|| WidgetInfo::labeled(Role::Label, true, &note));
+        }
         ui.add(Label::new(RichText::new(&link.file_name).size(13.0)).truncate());
     });
     row.col(|ui| {

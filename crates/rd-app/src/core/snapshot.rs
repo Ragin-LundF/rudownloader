@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,11 +6,16 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use rd_cnl::CnlServer;
-use rd_core::{DownloadState, Link, LinkId, LinkStatus, PackageId, PackageList, Settings, Variant};
+use rd_core::{
+    Account, AccountId, AccountSource, DownloadState, Link, LinkId, LinkStatus, PackageId,
+    PackageList, Settings, Transfer, Variant,
+};
+use rd_ytdlp::{CookieProblem, uses_keychain};
 use url::Url;
 
 use super::ToolStatus;
 use super::actor::{Actor, Live, lock};
+use crate::accounts::AccountState;
 
 /// Everything the UI renders, published about 4 times per second while something changes.
 #[derive(Debug, Clone, Default)]
@@ -24,6 +30,34 @@ pub struct Snapshot {
     pub tools: ToolStatus,
     /// The settings in use (the last ones saved).
     pub settings: Arc<Settings>,
+    /// Site accounts in the user's order (04 R13).
+    pub accounts: Vec<AccountView>,
+}
+
+impl Snapshot {
+    /// For the Accounts badge.
+    pub fn bad_accounts(&self) -> usize {
+        self.accounts.iter().filter(|view| view.is_bad()).count()
+    }
+}
+
+/// One account row. Never holds cookies or the path of a cookie file: the source names the browser
+/// and profile, or the picked file's name only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountView {
+    pub account: Account,
+    /// The last check or use; `None` = unchecked (every account after a start, until checked).
+    pub state: Option<AccountState>,
+    pub checking: bool,
+    /// Chrome family: macOS asks for the keychain password; explain "Always Allow" (R9).
+    pub keychain_prompt: bool,
+}
+
+impl AccountView {
+    /// `bad` and enabled: a disabled account is never used, so its problem needs no attention.
+    pub fn is_bad(&self) -> bool {
+        self.account.enabled && self.state.is_some_and(|state| state.is_bad())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +88,10 @@ pub struct LinkView {
     pub final_path: Option<PathBuf>,
     /// False for links that failed while being checked: Start ignores them, only remove and re-add helps.
     pub startable: bool,
+    /// The site account the link's yt-dlp download uses (R15: "via account" while it runs).
+    pub via_account: Option<AccountId>,
+    /// The account's cookies did not work for this link: the run went on without them (R8).
+    pub login_failed: Option<CookieProblem>,
 }
 
 /// Updates the download speeds and builds a snapshot when anything changed or bytes are moving;
@@ -82,6 +120,19 @@ pub(super) fn snapshot_if_changed(actor: &mut Actor) -> Option<Snapshot> {
         return None;
     }
     actor.changed = false;
+    let usable: HashSet<AccountId> = actor
+        .settings
+        .accounts
+        .iter()
+        .filter(|account| account.enabled)
+        .filter(|account| {
+            !actor
+                .accounts
+                .get(&account.id)
+                .is_some_and(AccountState::is_bad)
+        })
+        .map(|account| account.id)
+        .collect();
     Some(Snapshot {
         packages: actor
             .packages
@@ -97,7 +148,9 @@ pub(super) fn snapshot_if_changed(actor: &mut Actor) -> Option<Snapshot> {
                     .iter()
                     .map(|link| {
                         let pending = package.list == PackageList::AddLinks;
-                        link_view(link, actor.live.get(&link.id), pending)
+                        let failures = &actor.login_failures;
+                        let live = actor.live.get(&link.id);
+                        link_view(link, live, pending, failures, &usable)
                     })
                     .collect(),
             })
@@ -107,11 +160,48 @@ pub(super) fn snapshot_if_changed(actor: &mut Actor) -> Option<Snapshot> {
         cnl_addr: actor.cnl.as_ref().map(CnlServer::local_addr),
         tools: actor.tools.clone(),
         settings: Arc::new(actor.settings.clone()),
+        accounts: actor
+            .settings
+            .accounts
+            .iter()
+            .map(|account| AccountView {
+                account: account.clone(),
+                state: actor.accounts.get(&account.id).copied(),
+                checking: actor.checking.contains_key(&account.id),
+                keychain_prompt: matches!(
+                    &account.source,
+                    AccountSource::Browser { browser, .. } if uses_keychain(browser)
+                ),
+            })
+            .collect(),
     })
 }
 
-/// `pending`: on the Add links page, so the variants are copied for the choice.
-fn link_view(link: &Link, live: Option<&Live>, pending: bool) -> LinkView {
+/// The selected variant's yt-dlp transfer: the URL yt-dlp runs on and the remembered account.
+pub(super) fn ytdlp_transfer(link: &Link) -> Option<(&Url, Option<AccountId>)> {
+    match &link.item.variants.get(link.item.selected)?.transfer {
+        Transfer::YtDlp { url, account, .. } => Some((url, *account)),
+        _ => None,
+    }
+}
+
+/// A failed resolve has no variants yet, so its source URL counts too.
+fn login_failed(link: &Link, failures: &HashMap<Url, CookieProblem>) -> Option<CookieProblem> {
+    let transfer_url = ytdlp_transfer(link).map(|(url, _)| url);
+    std::iter::once(&link.item.source_url)
+        .chain(transfer_url)
+        .find_map(|url| failures.get(url).copied())
+}
+
+/// `pending`: on the Add links page, so the variants are copied for the choice. `usable`: the
+/// accounts yt-dlp may use (enabled, not `bad`).
+fn link_view(
+    link: &Link,
+    live: Option<&Live>,
+    pending: bool,
+    failures: &HashMap<Url, CookieProblem>,
+    usable: &HashSet<AccountId>,
+) -> LinkView {
     let (done, size) = match live {
         Some(live) => http_progress(lock(&live.state).as_ref()),
         None => http_progress(link.state.as_ref()),
@@ -139,6 +229,10 @@ fn link_view(link: &Link, live: Option<&Live>, pending: bool) -> LinkView {
         speed: live.map_or(0, |live| live.speed),
         final_path: link.final_path.clone(),
         startable: super::resolved::is_startable(link),
+        via_account: ytdlp_transfer(link)
+            .and_then(|(_, account)| account)
+            .filter(|account| usable.contains(account)),
+        login_failed: login_failed(link, failures),
     }
 }
 

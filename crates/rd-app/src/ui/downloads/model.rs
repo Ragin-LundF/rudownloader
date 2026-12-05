@@ -5,8 +5,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use rd_core::{LinkId, LinkStatus, PackageId, PackageList};
+use rd_ytdlp::CheckProblem;
 
 use crate::core::{LinkView, PackageView, Snapshot};
+use crate::ui::accounts::model::problem_key;
 use crate::ui::i18n::{t, tr};
 
 /// Display status. The order is the priority for a package: its status is the first one any of its
@@ -378,6 +380,20 @@ fn summarize(index: usize, package: &PackageView, hidden: &HashSet<LinkId>) -> O
         row.links += 1;
     }
     (row.links > 0).then_some(row)
+}
+
+/// The login note of a yt-dlp link and whether it is a problem (04 R8, R15): a failed account wins
+/// over "via account", which shows only while the link runs. A failed link shows its plain error
+/// instead: it was not downloaded.
+pub fn account_note(link: &LinkView) -> Option<(String, bool)> {
+    if let Some(problem) = link.login_failed
+        && !matches!(link.status, LinkStatus::Failed { .. })
+    {
+        let reason = t(problem_key(CheckProblem::Cookies(problem)));
+        return Some((tr("link.login_failed", &[("reason", &reason)]), true));
+    }
+    let via = link.via_account.is_some() && Status::of(link).is_going();
+    via.then(|| (t("link.via_account").to_owned(), false))
 }
 
 fn matches_query(package: &PackageView, query: &str) -> bool {

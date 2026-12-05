@@ -24,6 +24,8 @@ pub(in crate::ui::downloads) fn link(
         speed: 0,
         final_path: None,
         startable: true,
+        via_account: None,
+        login_failed: None,
     }
 }
 
@@ -408,4 +410,30 @@ fn clean_up_takes_only_complete_post_processed_downloads_packages() {
         &[10],
     );
     assert_eq!(model.finished, vec![LinkId(11), LinkId(14)]);
+}
+
+#[test]
+fn account_note_prefers_the_failed_login_and_shows_via_account_only_while_running() {
+    let account = rd_core::AccountId::generate();
+    let mut running = link(1, LinkStatus::Running, 1, Some(5));
+    assert_eq!(account_note(&running), None);
+
+    running.via_account = Some(account);
+    let (text, problem) = account_note(&running).unwrap();
+    assert_eq!(text, t("link.via_account"));
+    assert!(!problem);
+
+    let mut done = link(2, LinkStatus::Finished, 5, Some(5));
+    done.via_account = Some(account);
+    assert_eq!(account_note(&done), None, "only while it runs");
+
+    done.login_failed = Some(rd_ytdlp::CookieProblem::Rejected);
+    let (text, problem) = account_note(&done).unwrap();
+    assert!(problem);
+    assert!(text.contains(t("accounts.problem.rejected")), "{text}");
+
+    done.status = LinkStatus::Failed {
+        reason: "login needed".to_owned(),
+    };
+    assert_eq!(account_note(&done), None, "not downloaded: the plain error");
 }

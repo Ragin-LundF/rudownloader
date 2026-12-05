@@ -1,6 +1,7 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rd_core::{LinkId, PackageId, Settings};
+use rd_core::{AccountId, Browser, LinkId, PackageId, Settings};
 use tokio::sync::broadcast;
 use url::Url;
 
@@ -79,6 +80,42 @@ pub enum Command {
     InstallYtDlp,
     /// Detects the external tools again and looks up the latest yt-dlp release now.
     CheckToolUpdates,
+    /// Adds a site account (04 R14) at the end of the user's order and checks it. `id` comes from the
+    /// caller (`AccountId::generate`), so it can follow the new row; a known id is ignored. `site` is a
+    /// `rd_core::Site` key. A refused profile name or cookie file comes back as
+    /// [`Event::AccountNotAdded`].
+    AddAccount {
+        id: AccountId,
+        site: String,
+        input: AccountInput,
+    },
+    /// Removes the account and deletes its imported cookie file.
+    RemoveAccount(AccountId),
+    /// One place up or down in the order yt-dlp tries the accounts in (Q-320).
+    MoveAccount {
+        id: AccountId,
+        up: bool,
+    },
+    EnableAccount {
+        id: AccountId,
+        enabled: bool,
+    },
+    /// "Check now"; ignored while a check of that account runs.
+    CheckAccount(AccountId),
+    /// Checks every enabled account.
+    CheckAllAccounts,
+}
+
+/// Where a new account's login comes from.
+#[derive(Debug, Clone)]
+pub enum AccountInput {
+    /// Read live from the browser on every run; `profile` `None` = the browser's default.
+    Browser {
+        browser: Browser,
+        profile: Option<String>,
+    },
+    /// A cookies.txt the user picked; the app keeps a private copy, the original is only read.
+    CookieFile(PathBuf),
 }
 
 /// Things the UI should tell the user; everything else is in the [`super::Snapshot`].
@@ -96,6 +133,27 @@ pub enum Event {
     CnlUnavailable(String),
     /// Writing the database or the settings failed; it is retried with the next flush.
     StoreFailed(String),
+    /// [`Command::AddAccount`] refused the site, the browser or the cookie file.
+    AccountNotAdded {
+        id: AccountId,
+        reason: AccountRefusal,
+    },
+}
+
+/// Why an account was not added; the UI words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountRefusal {
+    UnknownSite,
+    /// A browser of a newer version.
+    UnknownBrowser,
+    /// The profile name holds characters yt-dlp gives a meaning (`:` `+` `/`), or starts with `-`.
+    InvalidProfile,
+    /// Not a cookies.txt file (Netscape format).
+    NotCookieFile,
+    /// The cookies.txt holds no cookie for the site.
+    NoSiteCookie,
+    /// The cookies.txt could not be read or stored.
+    ReadError,
 }
 
 /// Events kept for a UI that does not drain them; older ones are dropped.
