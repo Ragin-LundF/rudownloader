@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "rd-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -4016,7 +4016,7 @@ dependencies = [
 
 [[package]]
 name = "rd-cnl"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes",
  "base64",
@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "rd-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "regex",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "rd-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4066,7 +4066,7 @@ dependencies = [
 
 [[package]]
 name = "rd-extract"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4089,7 +4089,7 @@ dependencies = [
 
 [[package]]
 name = "rd-media"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes",
  "async-trait",
@@ -4110,7 +4110,7 @@ dependencies = [
 
 [[package]]
 name = "rd-net"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rd-core",
  "reqwest",
@@ -4123,7 +4123,7 @@ dependencies = [
 
 [[package]]
 name = "rd-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "keyring",
  "rd-core",
@@ -4137,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "rd-unpack"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "rd-core",
@@ -4151,7 +4151,7 @@ dependencies = [
 
 [[package]]
 name = "rd-ytdlp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
