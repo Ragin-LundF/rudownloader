@@ -5,8 +5,9 @@ use rd_core::Resolved;
 use rd_core::plugin::{ExtractError, Extractor, ResolveCtx};
 use url::Url;
 
+use crate::cookies::{AccountUse, CookieSource, run_with_cookies};
 use crate::formats::{Info, resolved};
-use crate::tool::{YtDlp, YtDlpError};
+use crate::tool::{YtDlp, YtDlpError, stderr_tail};
 
 /// Hosts that go straight to yt-dlp without the generic probe (02 B3); keep in sync with [`DOMAINS`].
 /// shortcut: fixed list; make it configurable when the settings page offers it.
@@ -39,6 +40,7 @@ pub struct YtDlpExtractor {
     priority: i32,
     /// The fallback leaves known hosts alone: the `hosts` instance already ran yt-dlp for them.
     skip_known_hosts: bool,
+    cookies: Vec<CookieSource>,
 }
 
 impl YtDlpExtractor {
@@ -49,7 +51,15 @@ impl YtDlpExtractor {
             patterns: HOSTS,
             priority: -50,
             skip_known_hosts: false,
+            cookies: Vec::new(),
         }
+    }
+
+    /// Accounts in the user's order, for the [`Self::hosts`] instance only: the fallback never runs
+    /// yt-dlp for an account's site (all are known hosts), so it never passes cookies.
+    pub fn with_cookies(mut self, cookies: Vec<CookieSource>) -> Self {
+        self.cookies = cookies;
+        self
     }
 
     /// Below the generic probe.
@@ -59,6 +69,7 @@ impl YtDlpExtractor {
             patterns: ANY_HTTP,
             priority: -200,
             skip_known_hosts: true,
+            cookies: Vec::new(),
         }
     }
 }
@@ -82,21 +93,50 @@ impl Extractor for YtDlpExtractor {
     }
 
     async fn resolve(&self, url: &Url, ctx: &ResolveCtx) -> Result<Resolved, ExtractError> {
+        self.resolve_with_account(url, ctx).await.0
+    }
+}
+
+impl YtDlpExtractor {
+    /// [`Extractor::resolve`] that also says whether the link needed an account (Q-327).
+    pub async fn resolve_with_account(
+        &self,
+        url: &Url,
+        ctx: &ResolveCtx,
+    ) -> (Result<Resolved, ExtractError>, Option<AccountUse>) {
         if !ctx.settings.ytdlp_enabled || (self.skip_known_hosts && is_known_host(url)) {
-            return Err(ExtractError::Unsupported);
+            return (Err(ExtractError::Unsupported), None);
         }
         let mut args = vec!["-J", "--flat-playlist"];
         if is_video_in_playlist(url) {
             args.push("--no-playlist");
         }
         args.extend(["--", url.as_str()]);
-        let output = self.ytdlp.run(args).await.map_err(|error| match error {
-            YtDlpError::NotInstalled => ExtractError::Unsupported,
-            YtDlpError::Failed(message) => extract_error(&message),
-        })?;
-        let info: Info = serde_json::from_slice(&output.stdout)
-            .map_err(|error| ExtractError::Parse(error.to_string()))?;
-        resolved(info, url, ctx.settings.preferred_video_quality)
+        let (output, used) = run_with_cookies(&self.cookies, url, None, |cookies| {
+            let args = &args;
+            async move {
+                match self.ytdlp.output(&cookies, args).await {
+                    Ok(output) if output.status.success() => (Ok(output.stdout), output.stderr),
+                    Ok(output) => (
+                        Err(YtDlpError::Failed(stderr_tail(&output.stderr))),
+                        output.stderr,
+                    ),
+                    Err(error) => (Err(error), Vec::new()),
+                }
+            }
+        })
+        .await;
+        let result = output
+            .map_err(|error| match error {
+                YtDlpError::NotInstalled => ExtractError::Unsupported,
+                YtDlpError::Failed(message) => extract_error(&message),
+            })
+            .and_then(|stdout| {
+                serde_json::from_slice::<Info>(&stdout)
+                    .map_err(|error| ExtractError::Parse(error.to_string()))
+            })
+            .and_then(|info| resolved(info, url, ctx.settings.preferred_video_quality));
+        (result, used)
     }
 }
 

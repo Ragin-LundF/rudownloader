@@ -116,15 +116,13 @@ mod tests {
     #[test]
     fn every_key_in_the_ui_tables_exists() {
         let known = keys(en::STRINGS);
-        let rows = crate::ui::settings::rows::GROUPS
-            .iter()
-            .flat_map(|(group, rows)| {
-                let texts = rows.iter().flat_map(|row| {
-                    let (label, description) = row.texts();
-                    std::iter::once(label).chain(description)
-                });
-                std::iter::once(*group).chain(texts)
+        let rows = crate::ui::settings::rows::GROUPS.iter().flat_map(|group| {
+            let texts = group.rows.iter().flat_map(|row| {
+                let (label, description) = row.texts();
+                std::iter::once(label).chain(description)
             });
+            [group.title, group.description].into_iter().chain(texts)
+        });
         let shortcuts = crate::ui::SHORTCUTS
             .iter()
             .flat_map(|(action, keys)| [*action, *keys]);

@@ -20,7 +20,8 @@ use rd_core::plugin::{
     PostProcessError, PostProcessor, ResolveCtx,
 };
 use rd_core::{
-    LinkId, LinkStatus, MediaItem, PackageId, PackageList, Resolved, Settings, Transfer, Variant,
+    FinishedCleanup, Link, LinkId, LinkStatus, MediaItem, Package, PackageId, PackageList,
+    Resolved, Settings, Transfer, Variant,
 };
 use tokio::net::TcpListener;
 use url::Url;
@@ -1573,4 +1574,276 @@ async fn recheck_after_restart(
     .await;
     core.shutdown().await;
     links(&rechecked)[0].id
+}
+
+/// Core with one "Pack" package of two files to download, run through `post_processor`.
+async fn pack_core(
+    dir: &Path,
+    cleanup: FinishedCleanup,
+    post_processor: Arc<dyn PostProcessor>,
+) -> Core {
+    let pack = extractor(r"^https://pack\.example/", |_| {
+        let mut items = vec![
+            stub_item("https://pack.example/a.txt", "a.txt", "dummy"),
+            stub_item("https://pack.example/b.txt", "b.txt", "dummy"),
+        ];
+        for item in &mut items {
+            item.package_hint = Some("Pack".to_owned());
+        }
+        Ok(Resolved::Items(items))
+    });
+    let config = CoreConfig {
+        plugins: Plugins {
+            extractors: vec![pack],
+            downloaders: vec![downloader("dummy", Behaviour::Write)],
+            post_processors: vec![post_processor],
+        },
+        ..setup(dir, |settings| settings.finished_cleanup = cleanup)
+    };
+    let core = build_core(config).await.unwrap();
+    add_and_start(&core, &[Url::parse("https://pack.example/").unwrap()], 2).await;
+    core
+}
+
+/// The snapshot once the package's post-processing ended; a clean-up after it happens in the
+/// same step, so this snapshot already shows it.
+async fn after_post_processing(core: &Core) -> Arc<Snapshot> {
+    wait_for(core, "post-processed package", |s| {
+        s.packages.is_empty() || s.packages.iter().all(|package| package.post_processed)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finished_package_leaves_the_list_after_post_processing_but_keeps_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let mut core = pack_core(
+        dir.path(),
+        FinishedCleanup::WhenPackageFinished,
+        recorder.clone(),
+    )
+    .await;
+    let Event::PackageFinished(package) = next_event(&mut core).await else {
+        panic!("the package did not finish");
+    };
+    wait_for(&core, "cleaned-up package", |s| s.packages.is_empty()).await;
+    let folder = downloads(dir.path()).join("Pack");
+    assert_eq!(
+        recorder.runs(),
+        [(package, vec![folder.join("a.txt"), folder.join("b.txt")])]
+    );
+    core.shutdown().await;
+
+    let stored = stored_packages(dir.path());
+    assert!(stored.is_empty(), "{stored:?}");
+    assert_eq!(names_in(&folder), ["a.txt", "b.txt"]);
+}
+
+struct FailingExtraction;
+
+#[async_trait]
+impl PostProcessor for FailingExtraction {
+    fn id(&self) -> &'static str {
+        "failing"
+    }
+
+    async fn run(&self, finished: &Finished<'_>) -> Result<(), PostProcessError> {
+        match finished {
+            Finished::Package(_) => Err(PostProcessError::Failed("broken archive".to_owned())),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_package_whose_post_processing_failed_stays_in_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = pack_core(
+        dir.path(),
+        FinishedCleanup::WhenPackageFinished,
+        Arc::new(FailingExtraction),
+    )
+    .await;
+
+    let done = after_post_processing(&core).await;
+    assert_eq!(links(&done).len(), 2);
+    core.shutdown().await;
+    assert_eq!(stored_packages(dir.path()).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn never_keeps_a_post_processed_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = pack_core(
+        dir.path(),
+        FinishedCleanup::Never,
+        Arc::new(Recorder::default()),
+    )
+    .await;
+
+    let done = after_post_processing(&core).await;
+    assert_eq!(links(&done).len(), 2);
+    core.shutdown().await;
+}
+
+fn stored_packages(dir: &Path) -> Vec<Package> {
+    rd_store::Store::open(&config(dir).database)
+        .unwrap()
+        .load_packages()
+        .unwrap()
+}
+
+fn stored_link(id: i64, file_name: &str, status: LinkStatus, final_path: Option<PathBuf>) -> Link {
+    Link {
+        id: LinkId(id),
+        item: stub_item(
+            &format!("https://files.example/{file_name}"),
+            file_name,
+            "dummy",
+        ),
+        status,
+        part_path: None,
+        final_path,
+        state: None,
+    }
+}
+
+/// A link whose check failed: nothing to download.
+fn unchecked_link(id: i64) -> Link {
+    let mut link = stored_link(
+        id,
+        "gone.txt",
+        LinkStatus::Failed {
+            reason: "offline".to_owned(),
+        },
+        None,
+    );
+    link.item.variants.clear();
+    link
+}
+
+fn stored_package(id: i64, folder: &Path, links: Vec<Link>) -> Package {
+    Package {
+        id: PackageId(id),
+        name: format!("p{id}"),
+        folder: folder.to_path_buf(),
+        list: PackageList::Downloads,
+        subfolder: None,
+        links,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn complete_packages_are_cleaned_up_at_start_before_the_first_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = setup(dir.path(), |settings| {
+        settings.finished_cleanup = FinishedCleanup::AtStart;
+    });
+    let folder = downloads(dir.path());
+    std::fs::create_dir_all(&folder).unwrap();
+    let done = |name: &str| {
+        let path = folder.join(name);
+        std::fs::write(&path, b"hello").unwrap();
+        Some(path)
+    };
+    let failed = LinkStatus::Failed {
+        reason: "404".to_owned(),
+    };
+    let packages = [
+        // Partly finished (one failed): the finished link stays with it.
+        stored_package(
+            1,
+            &folder,
+            vec![
+                stored_link(10, "done.txt", LinkStatus::Finished, done("done.txt")),
+                stored_link(11, "broken.txt", failed, None),
+            ],
+        ),
+        stored_package(
+            2,
+            &folder,
+            vec![stored_link(
+                20,
+                "alone.txt",
+                LinkStatus::Finished,
+                done("alone.txt"),
+            )],
+        ),
+        // Complete, but a restart cut its post-processing off: it stays until that ran again.
+        stored_package(
+            3,
+            &folder,
+            vec![stored_link(
+                30,
+                "late.txt",
+                LinkStatus::Finished,
+                done("late.txt"),
+            )],
+        ),
+        // Partly finished: the finished part stays for the extraction once the rest is done.
+        stored_package(
+            4,
+            &folder,
+            vec![
+                stored_link(40, "part1.rar", LinkStatus::Finished, done("part1.rar")),
+                stored_link(41, "part2.rar", LinkStatus::Paused, None),
+            ],
+        ),
+        // Complete and post-processed, with a link that failed when checked: only that one stays.
+        stored_package(
+            5,
+            &folder,
+            vec![
+                stored_link(50, "got.txt", LinkStatus::Finished, done("got.txt")),
+                unchecked_link(51),
+            ],
+        ),
+    ];
+    let mut store = rd_store::Store::open(&config.database).unwrap();
+    store.save_packages(&packages).unwrap();
+    store.mark_post_processed(PackageId(2)).unwrap();
+    store.mark_post_processed(PackageId(5)).unwrap();
+    drop(store);
+
+    let core = build_core(config).await.unwrap();
+    let first = first_snapshot(&core).await;
+    let left: Vec<(PackageId, LinkId)> = first
+        .packages
+        .iter()
+        .flat_map(|package| package.links.iter().map(|link| (package.id, link.id)))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (PackageId(1), LinkId(10)),
+            (PackageId(1), LinkId(11)),
+            (PackageId(3), LinkId(30)),
+            (PackageId(4), LinkId(40)),
+            (PackageId(4), LinkId(41)),
+            (PackageId(5), LinkId(51)),
+        ]
+    );
+    core.shutdown().await;
+
+    let stored = stored_packages(dir.path());
+    let stored_links: Vec<LinkId> = stored
+        .iter()
+        .flat_map(|package| package.links.iter().map(|link| link.id))
+        .collect();
+    assert_eq!(
+        stored_links,
+        [
+            LinkId(10),
+            LinkId(11),
+            LinkId(30),
+            LinkId(40),
+            LinkId(41),
+            LinkId(51)
+        ]
+    );
+    assert_eq!(
+        names_in(&folder),
+        ["alone.txt", "done.txt", "got.txt", "late.txt", "part1.rar"]
+    );
 }

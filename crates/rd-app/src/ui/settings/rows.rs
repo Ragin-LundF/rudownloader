@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use eframe::egui::{self, ComboBox, DragValue, RichText, Spinner, TextEdit, Ui};
-use rd_core::{FileExistsPolicy, Language, Settings, Theme, VideoQuality};
+use rd_core::{FileExistsPolicy, FinishedCleanup, Language, Settings, Theme, VideoQuality};
 
 use super::passwords::PasswordEditor;
 use crate::core::{Command, Core, Snapshot};
@@ -22,6 +22,7 @@ pub enum Row {
     Chunks,
     SpeedLimit,
     FileExists,
+    FinishedCleanup,
     Quality,
     Subtitles,
     Extract,
@@ -37,39 +38,88 @@ pub enum Row {
     FfmpegStatus,
 }
 
-pub const GROUPS: [(&str, &[Row]); 6] = [
-    (
-        "settings.group.general",
-        &[Row::Folder, Row::Theme, Row::Language],
-    ),
-    (
-        "settings.group.downloads",
-        &[
-            Row::Parallel,
-            Row::PerHost,
-            Row::Chunks,
-            Row::SpeedLimit,
+/// One entry of the sub-navigation: what the page shows when it is selected.
+pub struct Group {
+    /// Checked to render with the bundled fonts: "◐", "⧉" and "⇅" have no glyph (debug builds panic).
+    pub icon: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub rows: &'static [Row],
+}
+
+pub const GROUPS: [Group; 7] = [
+    Group {
+        icon: "↓",
+        title: "settings.group.downloads",
+        description: "settings.group.downloads_hint",
+        rows: &[
+            Row::Folder,
             Row::FileExists,
+            Row::Parallel,
+            Row::FinishedCleanup,
         ],
-    ),
-    ("settings.group.video", &[Row::Quality, Row::Subtitles]),
-    (
-        "settings.group.archives",
-        &[Row::Extract, Row::DeleteArchives, Row::Passwords],
-    ),
-    ("settings.group.browser", &[Row::Clipboard, Row::ClickNLoad]),
-    (
-        "settings.group.tools",
-        &[
+    },
+    Group {
+        icon: "⚡",
+        title: "settings.group.connection",
+        description: "settings.group.connection_hint",
+        rows: &[Row::PerHost, Row::Chunks, Row::SpeedLimit],
+    },
+    Group {
+        icon: "▶",
+        title: "settings.group.video",
+        description: "settings.group.video_hint",
+        rows: &[Row::Quality, Row::Subtitles, Row::YtDlpEnabled],
+    },
+    Group {
+        icon: "🗄",
+        title: "settings.group.archives",
+        description: "settings.group.archives_hint",
+        rows: &[Row::Extract, Row::DeleteArchives, Row::Passwords],
+    },
+    Group {
+        icon: "📋",
+        title: "settings.group.integration",
+        description: "settings.group.integration_hint",
+        rows: &[Row::Clipboard, Row::ClickNLoad],
+    },
+    Group {
+        icon: "🛠",
+        title: "settings.group.tools",
+        description: "settings.group.tools_hint",
+        rows: &[
             Row::YtDlpStatus,
             Row::DenoStatus,
             Row::FfmpegStatus,
-            Row::YtDlpEnabled,
             Row::YtDlpPath,
             Row::FfmpegPath,
         ],
-    ),
+    },
+    Group {
+        icon: "🎨",
+        title: "settings.group.appearance",
+        description: "settings.group.appearance_hint",
+        rows: &[Row::Theme, Row::Language],
+    },
 ];
+
+/// The rows matching `query` (lower case, not empty) as (index in [`GROUPS`], rows), groups
+/// without a match left out.
+pub fn search(query: &str) -> Vec<(usize, Vec<Row>)> {
+    GROUPS
+        .iter()
+        .enumerate()
+        .filter_map(|(index, group)| {
+            let rows: Vec<Row> = group
+                .rows
+                .iter()
+                .copied()
+                .filter(|row| row.matches(group.title, query))
+                .collect();
+            (!rows.is_empty()).then_some((index, rows))
+        })
+        .collect()
+}
 
 impl Row {
     /// Label and description keys.
@@ -83,6 +133,10 @@ impl Row {
             Self::Chunks => ("settings.chunks", "settings.chunks_hint"),
             Self::SpeedLimit => ("settings.speed_limit", "settings.speed_limit_hint"),
             Self::FileExists => ("settings.file_exists", ""),
+            Self::FinishedCleanup => (
+                "settings.finished_cleanup",
+                "settings.finished_cleanup_hint",
+            ),
             Self::Quality => ("settings.quality", "settings.quality_hint"),
             Self::Subtitles => ("settings.subtitles", "settings.subtitles_hint"),
             Self::Extract => ("settings.extract", "settings.extract_hint"),
@@ -225,6 +279,19 @@ pub fn control(
                 (FileExistsPolicy::Skip, t("settings.exists_skip")),
                 (FileExistsPolicy::Rename, t("settings.exists_rename")),
                 (FileExistsPolicy::Overwrite, t("settings.exists_overwrite")),
+            ],
+        ),
+        Row::FinishedCleanup => choice(
+            ui,
+            label,
+            &mut draft.finished_cleanup,
+            &[
+                (FinishedCleanup::Never, t("settings.cleanup_never")),
+                (
+                    FinishedCleanup::WhenPackageFinished,
+                    t("settings.cleanup_package"),
+                ),
+                (FinishedCleanup::AtStart, t("settings.cleanup_start")),
             ],
         ),
         Row::Quality => choice(
@@ -442,6 +509,32 @@ fn ytdlp_status(ui: &mut Ui, core: &Core, snapshot: &Snapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_finds_rows_across_groups_and_whole_groups_by_their_title() {
+        let titles = |query: &str| -> Vec<(&str, Vec<Row>)> {
+            search(query)
+                .into_iter()
+                .map(|(index, rows)| (GROUPS[index].title, rows))
+                .collect()
+        };
+
+        assert_eq!(
+            titles("folder"),
+            [
+                ("settings.group.downloads", vec![Row::Folder]),
+                ("settings.group.archives", vec![Row::Extract]),
+            ]
+        );
+        assert_eq!(
+            titles("archives"),
+            [(
+                "settings.group.archives",
+                vec![Row::Extract, Row::DeleteArchives, Row::Passwords]
+            )]
+        );
+        assert!(search("no such setting").is_empty());
+    }
 
     #[test]
     fn folder_takes_home_relative_and_absolute_paths_but_no_relative_one_or_file() {

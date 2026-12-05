@@ -1,4 +1,6 @@
-use rd_core::{Language, Settings, Theme, VideoQuality};
+use rd_core::{
+    Account, AccountId, AccountSource, Browser, Language, Settings, Theme, VideoQuality,
+};
 use rd_store::{load_settings, save_settings};
 
 #[test]
@@ -24,6 +26,27 @@ fn settings_with_plugin_section_survive_save_and_load() {
         subtitle_language: Some("de".to_owned()),
         ffmpeg_path: Some("/opt/ffmpeg".into()),
         speed_limit_enabled: true,
+        accounts: vec![
+            Account {
+                id: AccountId::generate(),
+                site: "youtube".to_owned(),
+                enabled: true,
+                source: AccountSource::Browser {
+                    browser: Browser::Chrome,
+                    profile: Some("Profile 1".to_owned()),
+                },
+                label: None,
+            },
+            Account {
+                id: AccountId::generate(),
+                site: "youtube".to_owned(),
+                enabled: false,
+                source: AccountSource::CookieFile {
+                    file_name: "cookies.txt".to_owned(),
+                },
+                label: Some("spare".to_owned()),
+            },
+        ],
         ..Settings::default()
     };
     settings.plugins.insert(
@@ -55,4 +78,31 @@ fn partial_file_keeps_defaults_and_unknown_keys() {
         Settings::default().chunks_per_download
     );
     assert_eq!(settings.plugins["from_newer_version"].as_integer(), Some(5));
+}
+
+#[test]
+fn accounts_load_from_toml_and_ignore_fields_of_newer_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    std::fs::write(
+        &path,
+        "[[accounts]]\n\
+         id = \"6f1c2b9e-3a4d-4e5f-8a7b-1c2d3e4f5a6b\"\n\
+         site = \"youtube\"\n\
+         enabled = true\n\
+         from_newer_version = 1\n\
+         source = { type = \"browser\", browser = \"safari\" }\n",
+    )
+    .unwrap();
+
+    let settings = load_settings(&path).unwrap();
+
+    assert_eq!(settings.accounts.len(), 1);
+    assert_eq!(
+        settings.accounts[0].source,
+        AccountSource::Browser {
+            browser: Browser::Safari,
+            profile: None
+        }
+    );
 }

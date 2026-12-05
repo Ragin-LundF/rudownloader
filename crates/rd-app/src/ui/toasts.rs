@@ -62,8 +62,7 @@ impl Toasts {
         self.push(title, url_list(urls), None, Some(text.join("\n")));
     }
 
-    pub fn removal(&mut self, name: &str, links: Vec<LinkId>) {
-        let title = tr("toast.removed", &[("name", &name)]);
+    pub fn removal(&mut self, title: String, links: Vec<LinkId>) {
         self.push(title, t("toast.files_kept").to_owned(), Some(links), None);
     }
 

@@ -6,12 +6,15 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use rd_core::plugin::{DownloadCtx, DownloadError, DownloadOutcome, Downloader};
-use rd_core::{FileExistsPolicy, Transfer};
+use rd_core::{AccountId, FileExistsPolicy, Transfer};
 use rd_net::RateLimiter;
 use rd_net::transfer::place_file;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
+use url::Url;
+
+use crate::cookies::{AccountUse, CookieSource, run_with_cookies};
 use crate::tool::{ProcessGroup, YtDlp, stderr_tail};
 
 const PROGRESS_PREFIX: &str = "rdprog ";
@@ -34,6 +37,7 @@ pub struct YtDlpDownloader {
     file_exists: FileExistsPolicy,
     ffmpeg_path: Option<PathBuf>,
     limiter: Arc<RateLimiter>,
+    cookies: Vec<CookieSource>,
 }
 
 impl YtDlpDownloader {
@@ -44,6 +48,7 @@ impl YtDlpDownloader {
             file_exists,
             ffmpeg_path,
             limiter: Arc::new(RateLimiter::new(0)),
+            cookies: Vec::new(),
         }
     }
 
@@ -73,31 +78,79 @@ impl Downloader for YtDlpDownloader {
         transfer: &Transfer,
         ctx: &DownloadCtx,
     ) -> Result<DownloadOutcome, DownloadError> {
+        self.download_with_account(transfer, ctx, None).await.0
+    }
+}
+
+impl YtDlpDownloader {
+    /// Accounts in the user's order (04 R5).
+    pub fn with_cookies(mut self, cookies: Vec<CookieSource>) -> Self {
+        self.cookies = cookies;
+        self
+    }
+
+    /// [`Downloader::download`] that also says whether the link needed an account (Q-327).
+    /// `remembered` is the account the link needed before: its cookies are passed from the start.
+    pub async fn download_with_account(
+        &self,
+        transfer: &Transfer,
+        ctx: &DownloadCtx,
+        remembered: Option<AccountId>,
+    ) -> (Result<DownloadOutcome, DownloadError>, Option<AccountUse>) {
         let Transfer::YtDlp { url, format } = transfer else {
-            return Err(DownloadError::Unsupported(transfer.protocol().to_owned()));
+            return (
+                Err(DownloadError::Unsupported(transfer.protocol().to_owned())),
+                None,
+            );
         };
         if ctx.part_path.extension() != Some(OsStr::new("part")) {
-            return Err(DownloadError::Io(std::io::Error::new(
+            let error = std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("part file must end in .part: {}", ctx.part_path.display()),
-            )));
+            );
+            return (Err(DownloadError::Io(error)), None);
         }
         let target = ctx.part_path.with_extension("");
         // shortcut: Skip sees only the planned name (the variant's container); a file yt-dlp would give
         // another extension (e.g. `mkv` for an unusual merge) is not found; check it after the download
         // if that matters.
-        if self.file_exists == FileExistsPolicy::Skip && fs::try_exists(&target).await? {
-            return Ok(DownloadOutcome::Skipped { path: target });
+        if self.file_exists == FileExistsPolicy::Skip {
+            match fs::try_exists(&target).await {
+                Ok(true) => return (Ok(DownloadOutcome::Skipped { path: target }), None),
+                Ok(false) => {}
+                Err(error) => return (Err(error.into()), None),
+            }
         }
         let work = ctx.part_path.with_extension("ytdlp");
-        fs::create_dir_all(&work).await?;
+        if let Err(error) = fs::create_dir_all(&work).await {
+            return (Err(error.into()), None);
+        }
+        let (finished, used) = run_with_cookies(&self.cookies, url, remembered, |cookies| {
+            self.run(url, format, &work, ctx, cookies)
+        })
+        .await;
+        let result = match finished {
+            Ok(finished) => self.place(&finished, &target, &work).await,
+            Err(error) => Err(error),
+        };
+        (result, used)
+    }
 
-        let mut command = self.ytdlp.command();
+    /// One yt-dlp run into `work`; the file it reported, and its raw stderr.
+    async fn run(
+        &self,
+        url: &Url,
+        format: &str,
+        work: &Path,
+        ctx: &DownloadCtx,
+        cookies: Vec<OsString>,
+    ) -> (Result<PathBuf, DownloadError>, Vec<u8>) {
+        let mut command = self.ytdlp.command(&cookies);
         command
             .arg("-f")
             .arg(format)
             .arg("-o")
-            .arg(output_template(&work))
+            .arg(output_template(work))
             .args(["--newline", "--progress", "--progress-template"])
             .arg(PROGRESS_TEMPLATE)
             .args(["--print", "after_move:rdpath %(filepath)s", "--no-simulate"])
@@ -109,44 +162,61 @@ impl Downloader for YtDlpDownloader {
         if let Some(ffmpeg) = &self.ffmpeg_path {
             command.arg("--ffmpeg-location").arg(ffmpeg);
         }
-        let mut child = command
+        let spawned = command
             .arg("--")
             .arg(url.as_str())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => return (Err(error.into()), Vec::new()),
+        };
         let _group = ProcessGroup::of(&child);
         let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            return Err(DownloadError::Network(
-                "yt-dlp output not captured".to_owned(),
-            ));
+            let error = DownloadError::Network("yt-dlp output not captured".to_owned());
+            return (Err(error), Vec::new());
         };
         let mut errors = Vec::new();
         let (printed, read) =
             tokio::join!(follow_output(stdout, ctx), stderr.read_to_end(&mut errors));
-        read?;
-        let status = child.wait().await?;
+        let status = match read.and(child.wait().await) {
+            Ok(status) => status,
+            Err(error) => return (Err(error.into()), errors),
+        };
         if !status.success() {
             let message = stderr_tail(&errors);
-            if FFMPEG_MISSING.iter().any(|text| message.contains(text)) {
-                return Err(DownloadError::FfmpegMissing);
-            }
-            return Err(DownloadError::Network(format!(
-                "yt-dlp {status}: {message}"
-            )));
+            let error = if FFMPEG_MISSING.iter().any(|text| message.contains(text)) {
+                DownloadError::FfmpegMissing
+            } else {
+                DownloadError::Network(format!("yt-dlp {status}: {message}"))
+            };
+            return (Err(error), errors);
         }
-        let finished = printed?
-            .filter(|path| path.starts_with(&work) && path.is_file())
-            .ok_or_else(|| DownloadError::Network("yt-dlp did not report the file".to_owned()))?;
+        let finished = printed.map_err(DownloadError::from).and_then(|printed| {
+            printed
+                .filter(|path| path.starts_with(work) && path.is_file())
+                .ok_or_else(|| DownloadError::Network("yt-dlp did not report the file".to_owned()))
+        });
+        (finished, errors)
+    }
+
+    /// Moves the finished file to the target name with yt-dlp's extension.
+    async fn place(
+        &self,
+        finished: &Path,
+        target: &Path,
+        work: &Path,
+    ) -> Result<DownloadOutcome, DownloadError> {
         let extension = finished.extension().unwrap_or_default();
         let path = place_file(
             self.file_exists,
-            &finished,
+            finished,
             &target.with_extension(extension),
         )
         .await?;
         // The file is in place; a work folder left behind only costs disk space.
-        let _ = fs::remove_dir_all(&work).await;
+        let _ = fs::remove_dir_all(work).await;
         Ok(DownloadOutcome::Completed { path })
     }
 }

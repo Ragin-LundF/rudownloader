@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
@@ -71,11 +71,16 @@ impl YtDlp {
     }
 
     /// A command with the options every call needs; `--ignore-config` keeps user config files from
-    /// changing the output we parse.
-    pub(crate) fn command(&self) -> Command {
+    /// changing the output we parse. A run with `cookies` keeps yt-dlp's warnings: the cookie
+    /// problems are only warnings (04 Y1); [`stderr_tail`] keeps them out of what is shown.
+    pub(crate) fn command(&self, cookies: &[OsString]) -> Command {
         let mut command = Command::new(&self.program);
+        command.arg("--ignore-config");
+        if cookies.is_empty() {
+            command.arg("--no-warnings");
+        }
         command
-            .args(["--ignore-config", "--no-warnings"])
+            .args(cookies)
             .stdin(Stdio::null())
             .kill_on_drop(true);
         // Own process group, so `ProcessGroup` can also stop ffmpeg and PyInstaller's child process.
@@ -90,8 +95,25 @@ impl YtDlp {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        let output = self.output(&[], args).await?;
+        if output.status.success() {
+            return Ok(output);
+        }
+        Err(YtDlpError::Failed(stderr_tail(&output.stderr)))
+    }
+
+    /// Runs to the end whatever the exit status; `Err` only when yt-dlp cannot run.
+    pub(crate) async fn output<I, S>(
+        &self,
+        cookies: &[OsString],
+        args: I,
+    ) -> Result<Output, YtDlpError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let child = self
-            .command()
+            .command(cookies)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -101,14 +123,10 @@ impl YtDlp {
                 _ => YtDlpError::Failed(error.to_string()),
             })?;
         let _group = ProcessGroup::of(&child);
-        let output = child
+        child
             .wait_with_output()
             .await
-            .map_err(|error| YtDlpError::Failed(error.to_string()))?;
-        if output.status.success() {
-            return Ok(output);
-        }
-        Err(YtDlpError::Failed(stderr_tail(&output.stderr)))
+            .map_err(|error| YtDlpError::Failed(error.to_string()))
     }
 }
 
@@ -157,9 +175,17 @@ pub async fn deno_version() -> Option<String> {
     output.status.success().then(|| version.to_owned())
 }
 
+/// The end of stderr without `WARNING:` lines, which can echo cookie-file lines verbatim
+/// (`skipping cookie file entry ...: '<line>'`, 04 Y1); only runs with cookies print warnings.
 pub(crate) fn stderr_tail(stderr: &[u8]) -> String {
-    let tail = &stderr[stderr.len().saturating_sub(STDERR_TAIL)..];
-    String::from_utf8_lossy(tail).trim().to_owned()
+    let text = String::from_utf8_lossy(stderr);
+    let shown: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("WARNING:"))
+        .collect();
+    let shown = shown.join("\n");
+    let start = shown.ceil_char_boundary(shown.len().saturating_sub(STDERR_TAIL));
+    shown[start..].trim().to_owned()
 }
 
 /// Kills the whole process group of a child from [`YtDlp::command`] when dropped (also on cancel):

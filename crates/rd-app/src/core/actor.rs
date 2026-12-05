@@ -13,7 +13,8 @@ use rd_core::plugin::{
     DownloadCtx, DownloadError, DownloadOutcome, DownloaderRegistry, Finished, PostProcessorChain,
 };
 use rd_core::{
-    DownloadState, Link, LinkId, LinkStatus, MediaItem, Package, PackageId, PackageList, Settings,
+    DownloadState, FinishedCleanup, Link, LinkId, LinkStatus, MediaItem, Package, PackageId,
+    PackageList, Settings,
 };
 use rd_engine::{DownloadStatus, Limits, QueuedDownload, Scheduler, SchedulerEvent};
 use rd_extract::{Pipeline, Resolution, extract_urls, normalized, split_duplicates};
@@ -85,6 +86,8 @@ pub(super) struct Actor {
     pub deleted: Vec<PackageId>,
     /// Packages whose post-processing ran or is running; reruns only after a restart interrupted it.
     post_processed: HashSet<PackageId>,
+    /// Packages whose post-processing ended (succeeded or failed); `post_processed` minus running ones.
+    pub post_processing_done: HashSet<PackageId>,
     pub post_processed_unsaved: Vec<PackageId>,
     /// Removed with "delete files" while running: a completion that was already on its way is deleted.
     pending_delete: HashSet<LinkId>,
@@ -105,7 +108,8 @@ pub(super) struct Actor {
     snapshot: watch::Sender<Arc<Snapshot>>,
     added: mpsc::UnboundedSender<Added>,
     flushed: mpsc::UnboundedSender<Flushed>,
-    processed: mpsc::UnboundedSender<PackageId>,
+    /// A package's post-processing ran, and whether it succeeded.
+    processed: mpsc::UnboundedSender<(PackageId, bool)>,
     cnl_links: mpsc::Sender<CnlLinks>,
     cnl_port: u16,
     pub tools: ToolStatus,
@@ -197,6 +201,7 @@ pub(super) async fn spawn(parts: Parts) -> Core {
         dirty: HashSet::new(),
         dirty_links: HashSet::new(),
         deleted: Vec::new(),
+        post_processing_done: parts.post_processed.clone(),
         post_processed: parts.post_processed,
         post_processed_unsaved: Vec::new(),
         pending_delete: HashSet::new(),
@@ -254,7 +259,7 @@ struct Receivers {
     added: mpsc::UnboundedReceiver<Added>,
     cnl: mpsc::Receiver<CnlLinks>,
     flushed: mpsc::UnboundedReceiver<Flushed>,
-    processed: mpsc::UnboundedReceiver<PackageId>,
+    processed: mpsc::UnboundedReceiver<(PackageId, bool)>,
     tools: mpsc::UnboundedReceiver<Report>,
 }
 
@@ -283,9 +288,8 @@ impl Actor {
                 Some(added) = receivers.added.recv() => self.on_resolved(added),
                 Some(links) = receivers.cnl.recv() => self.add_cnl_links(links),
                 Some(flushed) = receivers.flushed.recv() => self.on_flushed(flushed),
-                Some(package) = receivers.processed.recv() => {
-                    self.post_processed_unsaved.push(package);
-                    self.flush();
+                Some((package, succeeded)) = receivers.processed.recv() => {
+                    self.on_post_processed(package, succeeded);
                 }
                 _ = progress.tick(), if publishing => self.publish(),
                 _ = flush.tick() => self.flush(),
@@ -304,6 +308,9 @@ impl Actor {
     /// wait in their channel meanwhile, so links added at start-up are not "unsupported" and stored
     /// yt-dlp downloads don't fail only because yt-dlp was not looked up yet.
     async fn start_up(&mut self, reports: &mut mpsc::UnboundedReceiver<Report>) {
+        if self.settings.finished_cleanup == FinishedCleanup::AtStart {
+            self.clean_up_at_start();
+        }
         if self.settings.ytdlp_enabled {
             // The stored lists show while yt-dlp is looked up.
             self.publish();
@@ -1056,19 +1063,61 @@ impl Actor {
     }
 
     /// Whether the package is complete and its post-processing has not run yet; marks it as running.
-    /// Complete means every downloadable link is finished (links that failed while being checked
-    /// don't count) and there is at least one.
     fn claim_package(&mut self, index: usize) -> bool {
         let package = &self.packages[index];
-        let mut downloadable = package
-            .links
+        is_complete(package) && self.post_processed.insert(package.id)
+    }
+
+    /// A failed post-processing keeps the package, so the user sees what went wrong.
+    fn on_post_processed(&mut self, id: PackageId, succeeded: bool) {
+        self.post_processed_unsaved.push(id);
+        self.post_processing_done.insert(id);
+        self.changed = true;
+        if succeeded && self.settings.finished_cleanup == FinishedCleanup::WhenPackageFinished {
+            self.drop_finished(&HashSet::from([id]));
+        }
+        self.flush();
+    }
+
+    /// Only packages whose post-processing is done (so they were complete): a partly finished package
+    /// keeps its finished links for its later extraction, and an interrupted one runs again. Links
+    /// that never finished (failed when checked) stay.
+    fn clean_up_at_start(&mut self) {
+        let packages: HashSet<PackageId> = self
+            .packages
             .iter()
-            .filter(|link| is_startable(link))
-            .peekable();
-        let complete = package.list == PackageList::Downloads
-            && downloadable.peek().is_some()
-            && downloadable.all(|link| link.status == LinkStatus::Finished);
-        complete && self.post_processed.insert(package.id)
+            .filter(|package| self.post_processing_done.contains(&package.id))
+            .map(|package| package.id)
+            .collect();
+        self.drop_finished(&packages);
+        self.flush();
+    }
+
+    /// Takes the finished links out of these Downloads packages; a package left empty goes too.
+    /// Files stay on disk, and finished links have no work data left to clean up.
+    fn drop_finished(&mut self, packages: &HashSet<PackageId>) {
+        let mut emptied = HashSet::new();
+        for package in &mut self.packages {
+            if package.list != PackageList::Downloads || !packages.contains(&package.id) {
+                continue;
+            }
+            let before = package.links.len();
+            package
+                .links
+                .retain(|link| link.status != LinkStatus::Finished);
+            if package.links.is_empty() {
+                emptied.insert(package.id);
+            } else if package.links.len() != before {
+                self.dirty.insert(package.id);
+            }
+        }
+        self.packages
+            .retain(|package| !emptied.contains(&package.id));
+        for id in emptied {
+            self.dirty.remove(&id);
+            self.deleted.push(id);
+        }
+        self.changed = true;
     }
 
     fn spawn_post_processing(&self, package: Package, link: Option<usize>, whole: bool) {
@@ -1086,10 +1135,12 @@ impl Actor {
                 };
                 result = chain.run(&finished).await;
             }
-            if result.is_ok() && whole {
-                result = chain.run(&Finished::Package(&package)).await;
+            if whole {
+                if result.is_ok() {
+                    result = chain.run(&Finished::Package(&package)).await;
+                }
                 // Ran, also when it failed: a restart does not repeat a failed extraction.
-                let _ = processed.send(package.id);
+                let _ = processed.send((package.id, result.is_ok()));
                 if result.is_ok() {
                     outlet.emit(Event::PackageFinished(package.id));
                 }
@@ -1150,8 +1201,8 @@ impl Actor {
         for id in self.live.keys() {
             self.scheduler.stop(*id);
         }
-        while let Ok(package) = receivers.processed.try_recv() {
-            self.post_processed_unsaved.push(package);
+        while let Ok((package, succeeded)) = receivers.processed.try_recv() {
+            self.on_post_processed(package, succeeded);
         }
         if self.flushing
             && let Some(result) = receivers.flushed.recv().await
@@ -1183,4 +1234,17 @@ impl Actor {
                 Some((index, link))
             })
     }
+}
+
+/// Every downloadable link is finished (links that failed while being checked don't count), and
+/// there is at least one.
+fn is_complete(package: &Package) -> bool {
+    let mut downloadable = package
+        .links
+        .iter()
+        .filter(|link| is_startable(link))
+        .peekable();
+    package.list == PackageList::Downloads
+        && downloadable.peek().is_some()
+        && downloadable.all(|link| link.status == LinkStatus::Finished)
 }

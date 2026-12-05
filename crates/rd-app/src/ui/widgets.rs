@@ -1,4 +1,4 @@
-//! Custom-painted pieces of the design: progress bar, status pill, sparkline, rail item.
+//! Custom-painted pieces of the design: progress bar, status pill, sparkline, rail and nav items.
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Response, Role, Sense, Shape, Stroke, Ui,
@@ -154,15 +154,9 @@ pub fn badge(ui: &Ui, rect: egui::Rect, count: usize) {
 
 /// Icon over label, accent-tinted when current.
 pub fn rail_item(ui: &mut Ui, icon: &str, label: &str, current: bool, hint: &str) -> Response {
-    let p = Palette::of(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(Vec2::new(64.0, 56.0), Sense::click());
-    let (fg, bg) = match (current, response.hovered()) {
-        (true, _) => (p.accent, p.accent_soft),
-        (false, true) => (p.text, p.surface2),
-        (false, false) => (p.text2, Color32::TRANSPARENT),
-    };
+    let fg = item_background(ui, &response, current);
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(10), bg);
     painter.text(
         rect.center_top() + Vec2::new(0.0, 20.0),
         Align2::CENTER_CENTER,
@@ -177,14 +171,70 @@ pub fn rail_item(ui: &mut Ui, icon: &str, label: &str, current: bool, hint: &str
         FontId::proportional(11.0),
         fg,
     );
+    focus_ring(ui, &response);
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, current, label));
+    response.on_hover_text(hint)
+}
+
+/// Icon beside label, full width, for a page's sub-navigation; `dimmed` greys out an entry that
+/// has nothing to show (no search match).
+pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, current: bool, dimmed: bool) -> Response {
+    let p = Palette::of(ui.ctx());
+    let size = Vec2::new(ui.available_width(), 36.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fg = item_background(ui, &response, current);
+    let fg = if dimmed {
+        p.text3.gamma_multiply(0.6)
+    } else {
+        fg
+    };
+    let painter = ui.painter();
+    let left = rect.left_center();
+    painter.text(
+        left + Vec2::new(18.0, 0.0),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(16.0),
+        fg,
+    );
+    let font = if current {
+        semibold(13.0)
+    } else {
+        FontId::proportional(13.0)
+    };
+    painter.text(
+        left + Vec2::new(36.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        fg,
+    );
+    focus_ring(ui, &response);
+    response.widget_info(|| WidgetInfo::selected(Role::Button, !dimmed, current, label));
+    response
+}
+
+/// Paints the rounded background of a rail or nav item; returns its text colour.
+fn item_background(ui: &Ui, response: &Response, current: bool) -> Color32 {
+    let p = Palette::of(ui.ctx());
+    let (fg, bg) = match (current, response.hovered()) {
+        (true, _) => (p.accent, p.accent_soft),
+        (false, true) => (p.text, p.surface2),
+        (false, false) => (p.text2, Color32::TRANSPARENT),
+    };
+    ui.painter()
+        .rect_filled(response.rect, CornerRadius::same(10), bg);
+    fg
+}
+
+fn focus_ring(ui: &Ui, response: &Response) {
     if response.has_focus() {
-        painter.rect_stroke(
-            rect,
+        let p = Palette::of(ui.ctx());
+        ui.painter().rect_stroke(
+            response.rect,
             CornerRadius::same(10),
             Stroke::new(2.0, p.accent),
             egui::StrokeKind::Inside,
         );
     }
-    response.widget_info(|| WidgetInfo::selected(Role::Button, true, current, label));
-    response.on_hover_text(hint)
 }

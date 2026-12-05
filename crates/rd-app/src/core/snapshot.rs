@@ -32,6 +32,8 @@ pub struct PackageView {
     pub name: String,
     pub folder: PathBuf,
     pub list: PackageList,
+    /// The package's post-processing ran (succeeded or failed); false while pending or running.
+    pub post_processed: bool,
     pub links: Vec<LinkView>,
 }
 
@@ -89,6 +91,7 @@ pub(super) fn snapshot_if_changed(actor: &mut Actor) -> Option<Snapshot> {
                 name: package.name.clone(),
                 folder: package.folder.clone(),
                 list: package.list,
+                post_processed: actor.post_processing_done.contains(&package.id),
                 links: package
                     .links
                     .iter()

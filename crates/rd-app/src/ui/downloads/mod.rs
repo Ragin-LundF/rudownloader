@@ -107,7 +107,7 @@ impl DownloadsView {
         {
             self.keyboard(&ctx, core, toasts);
         }
-        let add_links = header::show(self, ui, core);
+        let add_links = header::show(self, ui, core, toasts);
         let empty = self.model.packages.is_empty();
         if !empty {
             self.show_details(ui, core, toasts);
@@ -295,7 +295,29 @@ impl DownloadsView {
         let Some((links, _)) = self.model.targets(selected) else {
             return;
         };
-        toasts.removal(&self.name_of(selected), links.clone());
+        let title = tr("toast.removed", &[("name", &self.name_of(selected))]);
+        self.remove_with_undo(title, links, core, toasts);
+    }
+
+    /// Removes every finished link from the list, behind one Undo toast; files stay on disk.
+    fn clean_up(&mut self, core: &Core, toasts: &mut Toasts) {
+        let links = self.model.finished.clone();
+        let title = match links.len() {
+            0 => return,
+            1 => t("toast.cleaned_one").to_owned(),
+            count => tr("toast.cleaned_many", &[("count", &count)]),
+        };
+        self.remove_with_undo(title, links, core, toasts);
+    }
+
+    fn remove_with_undo(
+        &mut self,
+        title: String,
+        links: Vec<LinkId>,
+        core: &Core,
+        toasts: &mut Toasts,
+    ) {
+        toasts.removal(title, links.clone());
         let going = self.hide_for_undo(links);
         if !going.is_empty() {
             core.send(Command::Pause(going));

@@ -55,7 +55,7 @@ pub(crate) const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
 
 const PAGES: [(Page, &str, &str); 4] = [
     (Page::Downloads, "↓", "page.downloads"),
-    (Page::AddLinks, "+", "page.add"),
+    (Page::AddLinks, "+", "page.add_short"),
     (Page::Accounts, "👤", "page.accounts"),
     (Page::Settings, "⚙", "page.settings"),
 ];
@@ -410,7 +410,10 @@ impl eframe::App for App {
                 delete_files: false,
             });
         }
-        let shutdown = tokio::time::timeout(Duration::from_secs(10), core.shutdown());
+        // Built inside the runtime: the timer needs its reactor. macOS "Quit" (Cmd+Q, Dock) runs this
+        // outside any runtime context, and a panic here aborts the app.
+        let shutdown =
+            async { tokio::time::timeout(Duration::from_secs(10), core.shutdown()).await };
         if self.runtime.block_on(shutdown).is_err() {
             eprintln!("{APP_NAME}: saving the state took longer than 10 s; quitting anyway");
         }

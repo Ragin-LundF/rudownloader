@@ -176,6 +176,9 @@ pub struct Model {
     pub packages: Vec<PackageRow>,
     pub rows: Vec<Row>,
     pub counts: [usize; 4],
+    /// The links "Clean up" removes: those of packages whose shown links all finished and whose
+    /// post-processing is done. A partly finished package keeps its links for its later extraction.
+    pub finished: Vec<LinkId>,
     pub downloading: usize,
     pub left: u64,
 }
@@ -210,11 +213,13 @@ impl Model {
                 .map(PackageRow::remaining)
                 .sum(),
             rows: Vec::new(),
+            finished: Vec::new(),
             packages,
             snapshot,
             hidden: inputs.hidden.clone(),
         };
         model.rows = model.visible_rows(inputs);
+        model.finished = model.cleanable_links();
         model
     }
 
@@ -292,6 +297,17 @@ impl Model {
                 Some((links.collect(), row.status))
             }
         }
+    }
+
+    fn cleanable_links(&self) -> Vec<LinkId> {
+        self.packages
+            .iter()
+            .filter(|row| row.status == Status::Finished)
+            .map(|row| self.package(row))
+            .filter(|package| package.post_processed)
+            .flat_map(|package| self.shown_links(package))
+            .map(|link| link.id)
+            .collect()
     }
 
     pub fn all_links(&self, wanted: impl Fn(Status) -> bool) -> Vec<LinkId> {

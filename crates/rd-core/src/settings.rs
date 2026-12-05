@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::account::Account;
+
 /// User settings (R28). Missing fields fall back to their defaults, so older files keep loading.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +30,9 @@ pub struct Settings {
     pub file_exists: FileExistsPolicy,
     pub extract_to_subfolder: bool,
     pub delete_archives_after_extract: bool,
+    pub finished_cleanup: FinishedCleanup,
+    /// Site logins in the user's order (04 R1); no secrets.
+    pub accounts: Vec<Account>,
     /// Plugin settings by section and plugin id, e.g. `[extractor.magentamusik]`; unknown sections are kept.
     #[serde(flatten)]
     pub plugins: BTreeMap<String, toml::Value>,
@@ -55,6 +60,8 @@ impl Default for Settings {
             file_exists: FileExistsPolicy::Rename,
             extract_to_subfolder: true,
             delete_archives_after_extract: true,
+            finished_cleanup: FinishedCleanup::Never,
+            accounts: Vec::new(),
             plugins: BTreeMap::new(),
         }
     }
@@ -97,4 +104,15 @@ pub enum FileExistsPolicy {
     Rename,
     Overwrite,
     Skip,
+}
+
+/// When finished downloads leave the Downloads list on their own; their files always stay on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FinishedCleanup {
+    Never,
+    /// Once every link is finished and the package's post-processing (extraction) is done.
+    WhenPackageFinished,
+    /// When the app starts, before the lists show.
+    AtStart,
 }

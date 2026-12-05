@@ -10,13 +10,14 @@ use super::model::Filter;
 use crate::core::{Command, Core};
 use crate::ui::i18n::{t, tr};
 use crate::ui::theme::{Palette, bold, semibold};
+use crate::ui::toasts::Toasts;
 use crate::ui::{COMMAND_KEY, format, widgets};
 
 const MB: u64 = 1_000_000;
 const LIMIT_PRESETS: [u64; 5] = [0, 1, 5, 10, 25];
 
 /// Returns true when "Add links" was pressed.
-pub fn show(view: &mut DownloadsView, ui: &mut Ui, core: &Core) -> bool {
+pub fn show(view: &mut DownloadsView, ui: &mut Ui, core: &Core, toasts: &mut Toasts) -> bool {
     let p = Palette::of(ui.ctx());
     let frame = Frame::new()
         .fill(p.surface)
@@ -46,11 +47,27 @@ pub fn show(view: &mut DownloadsView, ui: &mut Ui, core: &Core) -> bool {
                 {
                     view.start_or_pause_all(core);
                 }
+                clean_up(view, ui, core, toasts);
                 meter(view, ui, core);
             });
         });
     });
     add
+}
+
+fn clean_up(view: &mut DownloadsView, ui: &mut Ui, core: &Core, toasts: &mut Toasts) {
+    let any = !view.model.finished.is_empty();
+    let label = t("header.clean_up");
+    let button = Button::new(format!("✨  {label}")).min_size(Vec2::new(0.0, 36.0));
+    let response = ui.add_enabled(any, button);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, any, label));
+    if response
+        .on_hover_text(t("header.clean_up_hint"))
+        .on_disabled_hover_text(t("header.clean_up_none"))
+        .clicked()
+    {
+        view.clean_up(core, toasts);
+    }
 }
 
 fn primary(ui: &mut Ui, label: &str, height: f32) -> egui::Response {

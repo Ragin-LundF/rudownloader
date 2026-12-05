@@ -57,6 +57,7 @@ fn package(id: i64, list: PackageList, links: Vec<LinkView>) -> PackageView {
         name: format!("Package {id}"),
         folder: PathBuf::from(format!("/downloads/Package {id}")),
         list,
+        post_processed: false,
         links,
     }
 }

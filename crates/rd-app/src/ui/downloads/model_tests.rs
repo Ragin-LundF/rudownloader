@@ -33,6 +33,7 @@ pub(in crate::ui::downloads) fn package(id: i64, name: &str, links: Vec<LinkView
         name: name.to_owned(),
         folder: PathBuf::from("/tmp/downloads"),
         list: PackageList::Downloads,
+        post_processed: false,
         links,
     }
 }
@@ -362,4 +363,49 @@ fn title_shows_progress_of_active_downloads() {
         &[],
     );
     assert_eq!(unknown.title("RD"), "RD — 1 active");
+}
+
+#[test]
+fn clean_up_takes_only_complete_post_processed_downloads_packages() {
+    let done = |id, name, links| PackageView {
+        post_processed: true,
+        ..package(id, name, links)
+    };
+    let finished = |id| link(id, LinkStatus::Finished, 5, Some(5));
+    let mut pending = done(4, "d", vec![finished(9)]);
+    pending.list = PackageList::AddLinks;
+    let mut unreadable = link(4, failed(), 0, None);
+    unreadable.startable = false;
+    let model = build_hiding(
+        snapshot(vec![
+            done(
+                1,
+                "mixed",
+                vec![
+                    finished(1),
+                    link(2, failed(), 0, Some(5)),
+                    link(3, LinkStatus::Paused, 1, Some(5)),
+                    unreadable,
+                ],
+            ),
+            // Partly finished: its finished link stays for the later extraction.
+            package(
+                2,
+                "partly",
+                vec![
+                    link(5, LinkStatus::Running, 1, Some(5)),
+                    link(6, LinkStatus::Offline, 0, None),
+                    link(7, LinkStatus::Queued, 0, None),
+                    finished(8),
+                ],
+            ),
+            done(3, "hidden one", vec![finished(10), finished(11)]),
+            // Every link finished, but its extraction is still pending or running.
+            package(5, "unpacking", vec![finished(12), finished(13)]),
+            done(6, "complete", vec![finished(14)]),
+            pending,
+        ]),
+        &[10],
+    );
+    assert_eq!(model.finished, vec![LinkId(11), LinkId(14)]);
 }
