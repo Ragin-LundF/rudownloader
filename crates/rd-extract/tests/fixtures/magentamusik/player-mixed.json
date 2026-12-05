@@ -1,0 +1,44 @@
+{
+  "$type": "player",
+  "content": {
+    "feature": {
+      "metadata": { "id": "5555555555", "title": "Mixed concert" },
+      "representations": [
+        {
+          "contentPackages": [
+            {
+              "contentClass": "HD_H.264_DASH_Widevine",
+              "contentNumber": "5555555556",
+              "media": { "href": "{base}/media/hd" }
+            }
+          ],
+          "type": "DashStreaming",
+          "quality": "HD"
+        },
+        {
+          "contentPackages": [
+            {
+              "contentClass": "VR_H.264_HLS",
+              "contentNumber": "5555555557",
+              "media": { "href": "{base}/media/missing" }
+            }
+          ],
+          "type": "HlsStreaming",
+          "quality": "VR"
+        },
+        {
+          "contentPackages": [
+            {
+              "contentClass": "HD_H.264_HLS",
+              "contentNumber": "5555555558",
+              "media": { "href": "{base}/media/clear?drm=0" },
+              "drm": null
+            }
+          ],
+          "type": "HlsStreaming",
+          "quality": "HD"
+        }
+      ]
+    }
+  }
+}

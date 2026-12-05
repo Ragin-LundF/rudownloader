@@ -33,6 +33,12 @@ pub struct Variant {
     pub bitrate: Option<u64>,
     pub codecs: Option<String>,
     pub container: String,
+    /// Bytes this variant downloads, exact or estimated (bitrate × duration); `None` when unknown.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Sound only (no video stream), offered as "Audio only" next to the video variants.
+    #[serde(default)]
+    pub audio_only: bool,
 }
 
 /// What to download, as data. The engine picks the `Downloader` by [`Transfer::protocol`].
@@ -110,6 +116,14 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Transfer>(json).is_err(), "{json}");
         }
+    }
+
+    #[test]
+    fn variants_stored_before_size_and_audio_only_still_load() {
+        let json = r#"{"label":"720p","transfer":{"protocol":"http","url":"https://example.com/a"},
+            "height":720,"bitrate":null,"codecs":null,"container":"mp4"}"#;
+        let variant: Variant = serde_json::from_str(json).unwrap();
+        assert_eq!((variant.size, variant.audio_only), (None, false));
     }
 
     #[test]

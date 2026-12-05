@@ -1,10 +1,9 @@
 mod job;
-mod retry;
 mod table;
 
 use std::ffi::OsStr;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -12,21 +11,21 @@ use async_trait::async_trait;
 use fs4::tokio::AsyncFileExt;
 use rd_core::plugin::{DownloadCtx, DownloadError, DownloadOutcome, Downloader};
 use rd_core::{Chunk, DownloadState, FileExistsPolicy, HttpState, Transfer};
-use rd_net::reqwest::header::{CONTENT_RANGE, ETAG, HeaderName, IF_RANGE, LAST_MODIFIED, RANGE};
+use rd_net::RateLimiter;
+use rd_net::reqwest::header::{ETAG, HeaderName, LAST_MODIFIED};
 use rd_net::reqwest::{Client, Response, StatusCode};
+use rd_net::transfer::{
+    Backoff, RetryPolicy, content_range, place_file, send_get, without_credentials,
+};
 use tokio::fs;
 use url::Url;
 
 use job::Job;
-pub use retry::RetryPolicy;
-use retry::{Backoff, Failure};
 use table::ChunkTable;
 
 /// Files up to this size are fetched over one connection (R16).
 const MIN_CHUNKED_SIZE: u64 = 1024 * 1024;
 const MAX_CONNECTIONS: u32 = 16;
-/// Headers that must not follow a redirect to another origin.
-const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
 
 /// Chunked HTTP(S) download into `ctx.part_path` (which must end in `.part`), renamed when complete.
 pub struct HttpDownloader {
@@ -34,6 +33,7 @@ pub struct HttpDownloader {
     connections: usize,
     file_exists: FileExistsPolicy,
     retry: RetryPolicy,
+    limiter: Arc<RateLimiter>,
 }
 
 impl HttpDownloader {
@@ -49,7 +49,14 @@ impl HttpDownloader {
             connections: connections.clamp(1, MAX_CONNECTIONS) as usize,
             file_exists,
             retry,
+            limiter: Arc::new(RateLimiter::new(0)),
         }
+    }
+
+    /// Shares the global speed limit (R18); without it the download is unlimited.
+    pub fn with_rate_limiter(mut self, limiter: Arc<RateLimiter>) -> Self {
+        self.limiter = limiter;
+        self
     }
 
     async fn probe(&self, url: &Url, headers: &[(String, String)]) -> Result<Probe, DownloadError> {
@@ -129,6 +136,7 @@ impl HttpDownloader {
             meta,
             state: Arc::clone(&ctx.state),
             downloaded: Arc::clone(&ctx.downloaded),
+            limiter: Arc::clone(&self.limiter),
         };
         Ok((job, first))
     }
@@ -180,20 +188,18 @@ impl Downloader for HttpDownloader {
             return Ok(DownloadOutcome::Skipped { path: target });
         }
         let probe = self.probe(url, &ctx.headers).await?;
+        check_size(ctx.expected_size, probe.size)?;
         let connections = if probe.ranged { self.connections } else { 1 };
         let (job, first) = self.prepare(url, probe, ctx).await?;
         Arc::new(job).run(connections, first).await?;
-        let path = match self.file_exists {
-            FileExistsPolicy::Overwrite => {
-                fs::rename(&ctx.part_path, &target).await?;
-                target
-            }
-            // shortcut: Ask behaves like Rename until the UI can ask (T4+); Skip lands here only when
-            // the file appeared during the download.
-            FileExistsPolicy::Rename | FileExistsPolicy::Ask | FileExistsPolicy::Skip => {
-                move_to_free_name(&ctx.part_path, &target).await?
-            }
-        };
+        // A body of unknown size is checked once it has ended.
+        check_size(
+            ctx.expected_size,
+            Some(ctx.downloaded.load(Ordering::Relaxed)),
+        )?;
+        // On disk before the store can say Finished: a power loss must not leave holes in the file.
+        fs::File::open(&ctx.part_path).await?.sync_all().await?;
+        let path = place_file(self.file_exists, &ctx.part_path, &target).await?;
         Ok(DownloadOutcome::Completed { path })
     }
 }
@@ -236,21 +242,28 @@ impl Probe {
     }
 }
 
-/// `(first byte, total size)` from `Content-Range: bytes a-b/total`.
-fn content_range(response: &Response) -> Option<(u64, u64)> {
-    let value = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
-    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
-    let (first, _) = range.split_once('-')?;
-    Some((first.parse().ok()?, total.parse().ok()?))
+/// A server may answer with another file than the link check saw (an error page with status 200).
+fn check_size(expected: Option<u64>, got: Option<u64>) -> Result<(), DownloadError> {
+    match (expected, got) {
+        (Some(expected), Some(got)) if expected != got => {
+            Err(DownloadError::SizeChanged { expected, got })
+        }
+        _ => Ok(()),
+    }
 }
 
 fn wrong_range() -> DownloadError {
     DownloadError::Network("server sent another byte range or file than requested".to_owned())
 }
 
-/// Creates (or truncates) the part file after checking the free disk space, and preallocates it
+/// Creates (or replaces) the part file after checking the free disk space, and preallocates it
 /// when chunks are written at their offsets.
 async fn create_part(path: &Path, size: Option<u64>, preallocate: bool) -> io::Result<()> {
+    // A new inode: a late write of a dropped earlier job lands in the old, unlinked one.
+    match fs::remove_file(path).await {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     let file = fs::File::create(path).await?;
     let Some(size) = size else {
         return Ok(());
@@ -268,110 +281,7 @@ async fn create_part(path: &Path, size: Option<u64>, preallocate: bool) -> io::R
     Ok(())
 }
 
-fn without_credentials(headers: &[(String, String)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter(|(name, _)| {
-            !CREDENTIAL_HEADERS
-                .iter()
-                .any(|credential| name.eq_ignore_ascii_case(credential))
-        })
-        .cloned()
-        .collect()
-}
-
-/// GET with the item's headers and an optional `(from, to)` byte range (guarded by `if_range`);
-/// 5xx/429 are transient. 416 passes through for the open `bytes=0-` probe of an empty file.
-async fn send_get(
-    client: &Client,
-    url: &Url,
-    headers: &[(String, String)],
-    range: Option<(u64, Option<u64>)>,
-    if_range: Option<&str>,
-) -> Result<Response, Failure> {
-    let mut request = client.get(url.clone());
-    for (name, value) in headers {
-        request = request.header(name, value);
-    }
-    if let Some((from, to)) = range {
-        let to = to.map(|to| to.to_string()).unwrap_or_default();
-        request = request.header(RANGE, format!("bytes={from}-{to}"));
-    }
-    if let Some(validator) = if_range {
-        request = request.header(IF_RANGE, validator);
-    }
-    let response = request.send().await?;
-    let status = response.status();
-    if status.is_success()
-        || (status == StatusCode::RANGE_NOT_SATISFIABLE && range == Some((0, None)))
-    {
-        Ok(response)
-    } else if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-        Err(Failure::Transient(format!("HTTP {status}")))
-    } else {
-        Err(Failure::Fatal(DownloadError::Network(format!(
-            "HTTP {status}"
-        ))))
-    }
-}
-
-/// Moves the part file to `target` or the first free `name (n).ext` beside it. The name is claimed
-/// with `create_new` first, so a file another job just created there is never replaced.
-async fn move_to_free_name(part: &Path, target: &Path) -> io::Result<PathBuf> {
-    for n in 0u32.. {
-        let candidate = if n == 0 {
-            target.to_path_buf()
-        } else {
-            numbered(target, n)
-        };
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-            .await
-        {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-        if let Err(error) = fs::rename(part, &candidate).await {
-            let _ = fs::remove_file(&candidate).await;
-            return Err(error);
-        }
-        return Ok(candidate);
-    }
-    Err(io::Error::other("no free file name"))
-}
-
-/// Inserts ` (n)` before the first dot of the file name, so `x.part1.rar` becomes `x (1).part1.rar`
-/// and multi-part archive names keep working.
-fn numbered(target: &Path, n: u32) -> PathBuf {
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let split = name
-        .char_indices()
-        .skip(1)
-        .find(|&(_, c)| c == '.')
-        .map_or(name.len(), |(at, _)| at);
-    let (stem, extensions) = name.split_at(split);
-    target.with_file_name(format!("{stem} ({n}){extensions}"))
-}
-
 /// A poisoned lock is used as is: writers only assign plain values, so the data stays consistent.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counter_goes_before_the_first_dot_of_the_file_name() {
-        let numbered = |name: &str| numbered(Path::new("/d").join(name).as_path(), 2);
-
-        assert_eq!(numbered("x.part1.rar"), Path::new("/d/x (2).part1.rar"));
-        assert_eq!(numbered("file.bin"), Path::new("/d/file (2).bin"));
-        assert_eq!(numbered("README"), Path::new("/d/README (2)"));
-        assert_eq!(numbered(".hidden"), Path::new("/d/.hidden (2)"));
-    }
 }

@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Builds a universal (arm64 + x86_64) RuDownloader.app and .dmg under target/bundle.
+# Signing: ad-hoc only (codesign -s -). No Developer ID signing or notarisation, so
+# Gatekeeper blocks the first launch: System Settings > Privacy & Security > Open Anyway.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+APP_NAME=RuDownloader
+BUNDLE_ID=org.rudownloader.app # confirmed for the MVP (Q-315)
+TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+OUT=target/bundle
+APP="$OUT/$APP_NAME.app"
+export MACOSX_DEPLOYMENT_TARGET=11.0
+
+VERSION=$(cargo pkgid -p rd-app | sed 's/.*[#@]//')
+UNRAR_VERSION=$(cargo pkgid -p unrar_sys | sed 's/.*[#@]//')
+
+rustup target add "${TARGETS[@]}"
+for target in "${TARGETS[@]}"; do
+  cargo build --release --locked -p rd-app --target "$target"
+done
+
+rm -rf "$APP" "$OUT/$APP_NAME.dmg"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/licenses"
+binaries=()
+for target in "${TARGETS[@]}"; do binaries+=("target/$target/release/rd-app"); done
+lipo -create -output "$APP/Contents/MacOS/$APP_NAME" "${binaries[@]}"
+
+licenses="$APP/Contents/Resources/licenses"
+unrar_license=$(ls "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"unrar_sys-$UNRAR_VERSION"/vendor/unrar/license.txt | head -n 1)
+cp LICENSE "$licenses/LICENSE"
+cp "$unrar_license" "$licenses/UnRAR-LICENSE.txt"
+cp crates/rd-app/assets/fonts/Inter-LICENSE "$licenses/Inter-OFL.txt"
+# shortcut: hand-written notice, no cargo-about; generate THIRD-PARTY from Cargo.lock when a tool is adopted.
+cat > "$licenses/README" <<TXT
+$APP_NAME $VERSION is licensed under the MIT licence (LICENSE).
+
+Bundled third-party texts:
+- UnRAR-LICENSE.txt: unRAR source by Alexander Roshal, built in via the unrar_sys crate $UNRAR_VERSION.
+  The unRAR code may not be used to re-create the RAR compression algorithm.
+- Inter-OFL.txt: Inter font (SIL Open Font License 1.1), embedded in the UI.
+
+Other Rust crates are under MIT/Apache-2.0-style licences; see Cargo.lock in the source repository.
+TXT
+
+# shortcut: no app icon (macOS shows the generic one); add an .icns and CFBundleIconFile when there is artwork.
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$APP_NAME</string>
+  <key>CFBundleDisplayName</key><string>$APP_NAME</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
+  <key>CFBundleExecutable</key><string>$APP_NAME</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+plutil -lint "$APP/Contents/Info.plist" >/dev/null
+
+codesign --force -s - "$APP"
+hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$APP" -ov -format UDZO "$OUT/$APP_NAME.dmg"
+echo "$APP"
+echo "$OUT/$APP_NAME.dmg"

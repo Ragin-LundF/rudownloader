@@ -1,0 +1,306 @@
+//! The composition root (03 "Extension points"): the only place that knows concrete extractors,
+//! downloaders and post-processors and puts them into the registries.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rd_core::Settings;
+use rd_core::plugin::Downloader;
+use rd_core::plugin::{
+    DownloaderRegistry, Extractor, ExtractorRegistry, PostProcessor, PostProcessorChain,
+};
+use rd_engine::HttpDownloader;
+use rd_extract::{
+    GenericExtractor, MagentaMusikExtractor, PageScanExtractor, Pipeline, PipelineLimits,
+};
+use rd_media::dash::DashProbe;
+use rd_media::hls::HlsProbe;
+use rd_media::{DashDownloader, HlsDownloader};
+use rd_net::transfer::RetryPolicy;
+use rd_net::{Client, RateLimiter};
+use rd_store::{
+    KeychainPasswords, PasswordStore, SettingsError, Store, StoreError, load_settings,
+    migrate_plain_passwords, plain_passwords, save_settings,
+};
+use rd_unpack::{ExtractOptions, ExtractPostProcessor};
+use rd_ytdlp::{Releases, YtDlp, YtDlpDownloader, YtDlpExtractor};
+
+use super::Core;
+use super::actor::{self, Parts};
+use crate::tools::ToolSetup;
+
+/// Where the core keeps its data, plus extensions to register next to the built-in ones.
+pub struct CoreConfig {
+    pub settings_file: PathBuf,
+    pub database: PathBuf,
+    /// Click'n'Load port; clients expect [`rd_cnl::DEFAULT_PORT`], 0 picks a free one (tests).
+    pub cnl_port: u16,
+    /// Holds the app-managed yt-dlp.
+    pub tools_dir: PathBuf,
+    /// Where yt-dlp releases are looked up and downloaded from.
+    pub releases: Releases,
+    /// The archive password list (R25); the OS keychain outside tests (Q12).
+    pub passwords: Arc<dyn PasswordStore>,
+    pub plugins: Plugins,
+}
+
+impl CoreConfig {
+    /// `settings.toml`, `downloads.db` and `tools/` in `data_dir`, the default Click'n'Load port, yt-dlp
+    /// releases from GitHub, passwords in the keychain, no extra plugins.
+    pub fn in_dir(data_dir: &Path) -> Self {
+        Self {
+            settings_file: data_dir.join("settings.toml"),
+            database: data_dir.join("downloads.db"),
+            cnl_port: rd_cnl::DEFAULT_PORT,
+            tools_dir: data_dir.join("tools"),
+            releases: Releases::github(),
+            passwords: Arc::new(KeychainPasswords::new("RuDownloader")),
+            plugins: Plugins::default(),
+        }
+    }
+}
+
+/// Extra extensions, registered after the built-in ones: a downloader replaces a built-in one with
+/// the same protocol key, post-processors run after the built-in steps.
+#[derive(Default, Clone)]
+pub struct Plugins {
+    pub extractors: Vec<Arc<dyn Extractor>>,
+    pub downloaders: Vec<Arc<dyn Downloader>>,
+    pub post_processors: Vec<Arc<dyn PostProcessor>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    #[error(transparent)]
+    Settings(#[from] SettingsError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("cannot create the HTTP client: {0}")]
+    Http(#[from] rd_net::reqwest::Error),
+    #[error("invalid extractor setup: {0}")]
+    Extractors(String),
+}
+
+/// Loads settings and the stored lists, registers every extension and starts the core on the current
+/// tokio runtime (resuming downloads that were running).
+pub async fn build_core(config: CoreConfig) -> Result<Core, CoreError> {
+    let mut settings = load_settings(&config.settings_file)?;
+    match migrate_plain_passwords(&mut settings, config.passwords.as_ref()) {
+        // The keychain has the list now; the plain copy goes at the next successful save.
+        Ok(true) => {
+            if let Err(error) = save_settings(&config.settings_file, &settings) {
+                eprintln!("RuDownloader: settings not saved after moving the passwords: {error}");
+            }
+        }
+        Ok(false) => {}
+        // The plain list stays in the file and is moved at the next start.
+        Err(error) => {
+            eprintln!("RuDownloader: archive passwords not moved to the keychain: {error}")
+        }
+    }
+    let store = Store::open(&config.database)?;
+    let packages = store.load_packages()?;
+    let post_processed = store.post_processed()?;
+    let client = rd_net::build_client()?;
+    let limiter = Arc::new(RateLimiter::new(actor::speed_limit(&settings)));
+    let tools = ToolSetup {
+        releases: config.releases,
+        managed: config.tools_dir.join("yt-dlp"),
+        ytdlp_path: settings.ytdlp_path.clone(),
+        ffmpeg_path: settings.ffmpeg_path.clone(),
+    };
+    let components = Components {
+        client,
+        limiter: Arc::clone(&limiter),
+        plugins: config.plugins,
+        passwords: config.passwords,
+    };
+    // Without yt-dlp: the core looks it up after the window is up (start-up NFR, T17).
+    let Assembled {
+        pipeline,
+        registry,
+        chain,
+    } = components.assemble(&settings, None)?;
+    Ok(actor::spawn(Parts {
+        settings,
+        settings_file: config.settings_file,
+        store,
+        packages,
+        post_processed,
+        pipeline,
+        registry,
+        chain,
+        limiter,
+        cnl_port: config.cnl_port,
+        tools,
+        components,
+    })
+    .await)
+}
+
+pub(super) const DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Not installed is a normal state: the backend then answers "unsupported" and the app works without
+/// it (R9) until the user installs the managed copy, which it then uses without a restart.
+pub(super) async fn discover_ytdlp(settings: &Settings, managed: &Path) -> Option<YtDlp> {
+    if !settings.ytdlp_enabled {
+        return None;
+    }
+    // A hanging program must not stall the core; it then counts as not found.
+    let found = tokio::time::timeout(
+        DISCOVER_TIMEOUT,
+        YtDlp::discover(settings.ytdlp_path.as_deref(), managed),
+    )
+    .await;
+    usable_ytdlp(settings, managed, found.ok().and_then(Result::ok))
+}
+
+/// The yt-dlp the backend uses after a lookup: the one `found`, else where it is expected.
+pub(super) fn usable_ytdlp(
+    settings: &Settings,
+    managed: &Path,
+    found: Option<YtDlp>,
+) -> Option<YtDlp> {
+    if !settings.ytdlp_enabled {
+        return None;
+    }
+    let fallback = || {
+        let path = settings.ytdlp_path.clone();
+        YtDlp::expected_at(path.unwrap_or_else(|| managed.to_path_buf()))
+    };
+    Some(found.unwrap_or_else(fallback))
+}
+
+/// What the parts built from the settings need; kept by the core, so new settings apply without a
+/// restart (03 R28).
+pub(super) struct Components {
+    client: Client,
+    limiter: Arc<RateLimiter>,
+    plugins: Plugins,
+    passwords: Arc<dyn PasswordStore>,
+}
+
+/// The parts that depend on the settings.
+pub(super) struct Assembled {
+    pub pipeline: Pipeline,
+    pub registry: DownloaderRegistry,
+    pub chain: PostProcessorChain,
+}
+
+impl Components {
+    pub fn assemble(
+        &self,
+        settings: &Settings,
+        ytdlp: Option<YtDlp>,
+    ) -> Result<Assembled, CoreError> {
+        let Plugins {
+            extractors,
+            downloaders,
+            post_processors,
+        } = self.plugins.clone();
+        let extractors = built_in_extractors(&self.client, ytdlp.clone())?
+            .into_iter()
+            .chain(extractors)
+            .collect();
+        let extractors = ExtractorRegistry::new(extractors)
+            .map_err(|error| CoreError::Extractors(error.to_string()))?;
+        let pipeline = Pipeline::new(
+            extractors,
+            Arc::new(settings.clone()),
+            PipelineLimits::default(),
+        );
+        let mut registry = DownloaderRegistry::default();
+        for downloader in built_in_downloaders(settings, &self.client, &self.limiter, ytdlp)
+            .into_iter()
+            .chain(downloaders)
+        {
+            registry.register(downloader);
+        }
+        let mut chain = PostProcessorChain::default();
+        let extract = ExtractOptions {
+            to_subfolder: settings.extract_to_subfolder,
+            delete_archives: settings.delete_archives_after_extract,
+        };
+        let passwords = Arc::clone(&self.passwords);
+        // Still in the settings while moving them to the keychain fails (it is tried at each start).
+        let plain = plain_passwords(settings);
+        // shortcut: no package password yet (R25: it would come first); only the settings list.
+        chain.push(Arc::new(ExtractPostProcessor::new(
+            extract,
+            Arc::new(move |_| {
+                let mut list = passwords.load().unwrap_or_else(|error| {
+                    eprintln!("RuDownloader: archive passwords unavailable: {error}");
+                    Vec::new()
+                });
+                for password in &plain {
+                    if !list.contains(password) {
+                        list.push(password.clone());
+                    }
+                }
+                list
+            }),
+        )));
+        for step in post_processors {
+            chain.push(step);
+        }
+        Ok(Assembled {
+            pipeline,
+            registry,
+            chain,
+        })
+    }
+}
+
+fn built_in_extractors(
+    client: &Client,
+    ytdlp: Option<YtDlp>,
+) -> Result<Vec<Arc<dyn Extractor>>, CoreError> {
+    let hls = Arc::new(HlsProbe::new(client.clone()));
+    let magenta = MagentaMusikExtractor::new(client.clone(), hls.clone())
+        .map_err(|error| CoreError::Extractors(error.to_string()))?;
+    let mut extractors: Vec<Arc<dyn Extractor>> = vec![
+        Arc::new(magenta),
+        Arc::new(GenericExtractor::new(
+            client.clone(),
+            hls,
+            Arc::new(DashProbe::new(client.clone())),
+        )),
+        Arc::new(PageScanExtractor::new(client.clone())),
+    ];
+    if let Some(ytdlp) = ytdlp {
+        extractors.push(Arc::new(YtDlpExtractor::hosts(ytdlp.clone())));
+        extractors.push(Arc::new(YtDlpExtractor::fallback(ytdlp)));
+    }
+    Ok(extractors)
+}
+
+fn built_in_downloaders(
+    settings: &Settings,
+    client: &Client,
+    limiter: &Arc<RateLimiter>,
+    ytdlp: Option<YtDlp>,
+) -> Vec<Arc<dyn Downloader>> {
+    let retry = RetryPolicy::default();
+    let (exists, ffmpeg) = (settings.file_exists, settings.ffmpeg_path.clone());
+    let mut downloaders: Vec<Arc<dyn Downloader>> = vec![
+        Arc::new(
+            HttpDownloader::new(client.clone(), settings.chunks_per_download, exists, retry)
+                .with_rate_limiter(Arc::clone(limiter)),
+        ),
+        Arc::new(
+            HlsDownloader::new(client.clone(), exists, retry, ffmpeg.clone())
+                .with_rate_limiter(Arc::clone(limiter)),
+        ),
+        Arc::new(
+            DashDownloader::new(client.clone(), exists, retry, ffmpeg.clone())
+                .with_rate_limiter(Arc::clone(limiter)),
+        ),
+    ];
+    if let Some(ytdlp) = ytdlp {
+        downloaders.push(Arc::new(
+            YtDlpDownloader::new(ytdlp, exists, ffmpeg).with_rate_limiter(Arc::clone(limiter)),
+        ));
+    }
+    downloaders
+}

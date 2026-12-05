@@ -10,6 +10,6 @@ mod importer;
 mod post_processor;
 
 pub use downloader::{DownloadCtx, DownloadError, DownloadOutcome, Downloader, DownloaderRegistry};
-pub use extractor::{ExtractError, Extractor, ExtractorRegistry, ResolveCtx};
+pub use extractor::{ExtractError, Extractor, ExtractorRegistry, ManifestProbe, ResolveCtx};
 pub use importer::{ContainerImporter, ImportError, ImporterRegistry};
 pub use post_processor::{Finished, PostProcessError, PostProcessor, PostProcessorChain};

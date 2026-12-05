@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -24,6 +25,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The HLS/DASH tests generate fixtures with ffmpeg and check the output with ffprobe.
+      - run: brew install ffmpeg
       - run: cargo test --workspace
       # The 50 ms load budget (NFR) only applies to release builds.
       - run: cargo test --release -p rd-store --test store opens_and_loads_ten_thousand_links_quickly -- --nocapture
+
+  bundle:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup toolchain install
+      - run: ./scripts/bundle-macos.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: RuDownloader-macos
+          path: target/bundle/RuDownloader.dmg

@@ -20,7 +20,8 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rd_core::plugin::{DownloadCtx, DownloadError, DownloadOutcome, Downloader};
 use rd_core::{Chunk, DownloadState, FileExistsPolicy, HttpState, Transfer};
-use rd_engine::{HttpDownloader, RetryPolicy};
+use rd_engine::HttpDownloader;
+use rd_net::transfer::RetryPolicy;
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -182,9 +183,16 @@ impl Server {
             }
             frame
         });
-        let body = match stall {
-            None => BodyExt::boxed(StreamBody::new(frames)),
-            Some(_) => BodyExt::boxed(StreamBody::new(frames.chain(stream::pending()))),
+        let body = if stall.is_some() {
+            BodyExt::boxed(StreamBody::new(frames.chain(stream::pending())))
+        } else if cut {
+            // Ends the body short a moment later, so the sent bytes reach the client before the drop.
+            let pause = stream::once(tokio::time::sleep(Duration::from_millis(50)));
+            BodyExt::boxed(StreamBody::new(
+                frames.chain(pause.filter_map(|()| async { None })),
+            ))
+        } else {
+            BodyExt::boxed(StreamBody::new(frames))
         };
         response.body(body).unwrap()
     }
@@ -251,6 +259,7 @@ fn ctx(dir: &Path) -> DownloadCtx {
         part_path: dir.join("file.bin.part"),
         state: Arc::new(Mutex::new(None)),
         downloaded: Arc::new(AtomicU64::new(0)),
+        expected_size: None,
     }
 }
 
@@ -316,6 +325,33 @@ async fn result_is_byte_identical_for_1_4_and_16_connections() {
 }
 
 #[tokio::test]
+async fn another_size_than_the_link_check_found_fails_instead_of_finishing() {
+    let expected = 200 * MIB as u64;
+    // A small error page sent with status 200, once with and once without Content-Length.
+    for no_length in [false, true] {
+        let server = Server {
+            ranges: false,
+            no_length,
+            ..Server::new(test_data(1600))
+        };
+        let url = Arc::new(server).start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = DownloadCtx {
+            expected_size: Some(expected),
+            ..ctx(dir.path())
+        };
+
+        let result = within(downloader(4).download(&http(&url), &ctx)).await;
+
+        assert!(
+            matches!(result, Err(DownloadError::SizeChanged { expected: e, got: 1600 }) if e == expected),
+            "no_length {no_length}: {result:?}"
+        );
+        assert!(!target(dir.path()).exists(), "no_length {no_length}");
+    }
+}
+
+#[tokio::test]
 async fn server_without_ranges_is_downloaded_over_one_connection() {
     let data = test_data(3 * MIB);
     let server = Arc::new(Server {
@@ -340,7 +376,11 @@ async fn resume_after_abort_skips_written_bytes() {
     let server = Arc::new(Server::new(data.clone()));
     let url = Arc::clone(&server).start().await;
     let dir = tempfile::tempdir().unwrap();
-    let ctx = ctx(dir.path());
+    // The resumed count starts at the stored bytes, so the right size is no `SizeChanged`.
+    let ctx = DownloadCtx {
+        expected_size: Some(data.len() as u64),
+        ..ctx(dir.path())
+    };
     abort_midway(&server, &url, &ctx).await;
     let served_before = server.served.load(Ordering::SeqCst);
 
@@ -418,15 +458,240 @@ async fn existing_file_is_kept_and_the_download_renamed() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(target(dir.path()), b"old").unwrap();
 
+    let outcome = within(downloader(4).download(&http(&url), &ctx(dir.path())))
+        .await
+        .unwrap();
+
+    let renamed = dir.path().join("file (1).bin");
+    assert_eq!(
+        outcome,
+        DownloadOutcome::Completed {
+            path: renamed.clone()
+        }
+    );
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), b"old");
+    assert_eq!(std::fs::read(renamed).unwrap(), data);
+}
+
+#[tokio::test]
+async fn overwrite_policy_replaces_the_existing_file() {
+    let data = test_data(1000);
+    let url = Arc::new(Server::new(data.clone())).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(target(dir.path()), b"old").unwrap();
+
+    let outcome = within(
+        downloader_with(4, FileExistsPolicy::Overwrite).download(&http(&url), &ctx(dir.path())),
+    )
+    .await
+    .unwrap();
+
+    let path = target(dir.path());
+    assert_eq!(outcome, DownloadOutcome::Completed { path });
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), data);
+}
+
+#[tokio::test]
+async fn skip_policy_keeps_the_existing_file_without_a_request() {
+    let server = Arc::new(Server::new(test_data(1000)));
+    let url = Arc::clone(&server).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(target(dir.path()), b"old").unwrap();
+
+    let outcome =
+        within(downloader_with(4, FileExistsPolicy::Skip).download(&http(&url), &ctx(dir.path())))
+            .await
+            .unwrap();
+
+    let path = target(dir.path());
+    assert_eq!(outcome, DownloadOutcome::Skipped { path });
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), b"old");
+    assert_eq!(server.served.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn part_path_without_part_extension_is_rejected() {
+    let url = Arc::new(Server::new(test_data(1000))).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = DownloadCtx {
+        part_path: target(dir.path()),
+        ..ctx(dir.path())
+    };
+
+    let result = within(downloader(4).download(&http(&url), &ctx)).await;
+
+    let invalid = matches!(&result, Err(DownloadError::Io(error))
+        if error.kind() == std::io::ErrorKind::InvalidInput);
+    assert!(invalid, "{result:?}");
+}
+
+#[tokio::test]
+async fn chunk_with_a_wrong_content_range_fails_without_writing() {
+    let server = Arc::new(Server {
+        wrong_total: true,
+        ..Server::new(test_data(4 * MIB))
+    });
+    let url = Arc::clone(&server).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx(dir.path());
+
+    let result = within(downloader(4).download(&http(&url), &ctx)).await;
+
+    assert!(
+        matches!(result, Err(DownloadError::Network(_))),
+        "{result:?}"
+    );
+    assert!(!target(dir.path()).exists());
+    let Some(DownloadState::Http(state)) = ctx.state.lock().unwrap().clone() else {
+        panic!("no http state");
+    };
+    assert!(state.chunks[1..].iter().all(|chunk| chunk.done == 0));
+}
+
+#[tokio::test]
+async fn file_changed_before_a_chunk_retry_fails_instead_of_mixing_versions() {
+    let server = Arc::new(Server {
+        etag_after_cut: Some("\"v2\"".to_owned()),
+        ..Server::new(test_data(3 * MIB))
+    });
+    server.cuts.store(1, Ordering::SeqCst);
+    let url = Arc::clone(&server).start().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // The retry sends If-Range "v1"; the server now has "v2" and answers 200 with the whole file.
+    let result = within(downloader(1).download(&http(&url), &ctx(dir.path()))).await;
+
+    assert!(
+        matches!(result, Err(DownloadError::Network(_))),
+        "{result:?}"
+    );
+    assert!(!target(dir.path()).exists());
+}
+
+#[tokio::test]
+async fn chunks_cut_mid_stream_are_retried_from_where_they_stopped() {
+    let data = test_data(4 * MIB);
+    let server = Arc::new(Server::new(data.clone()));
+    server.cuts.store(3, Ordering::SeqCst);
+    let url = Arc::clone(&server).start().await;
+    let dir = tempfile::tempdir().unwrap();
+
     within(downloader(4).download(&http(&url), &ctx(dir.path())))
         .await
         .unwrap();
 
-    assert_eq!(std::fs::read(target(dir.path())).unwrap(), b"old");
-    assert_eq!(
-        std::fs::read(dir.path().join("file (1).bin")).unwrap(),
-        data
-    );
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), data);
+    assert_eq!(server.cuts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn idle_connection_splits_a_slow_chunk() {
+    let data = test_data(8 * MIB);
+    let server = Server {
+        slow_start: true,
+        ..Server::new(data.clone())
+    };
+    let url = Arc::new(server).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx(dir.path());
+
+    within(downloader(2).download(&http(&url), &ctx))
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), data);
+    let Some(DownloadState::Http(state)) = ctx.state.lock().unwrap().clone() else {
+        panic!("no http state");
+    };
+    assert!(state.chunks.len() > 2, "{:?}", state.chunks);
+}
+
+#[tokio::test]
+async fn unknown_size_is_downloaded_until_the_body_ends() {
+    let data = test_data(3 * MIB + 5);
+    let server = Server {
+        ranges: false,
+        no_length: true,
+        ..Server::new(data.clone())
+    };
+    let url = Arc::new(server).start().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    within(downloader(4).download(&http(&url), &ctx(dir.path())))
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), data);
+}
+
+#[tokio::test]
+async fn empty_file_answered_with_416_gives_an_empty_file() {
+    let url = Arc::new(Server::new(Bytes::new())).start().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    within(downloader(4).download(&http(&url), &ctx(dir.path())))
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), b"");
+}
+
+#[tokio::test]
+async fn credentials_are_not_sent_to_another_origin_after_a_redirect() {
+    let data = test_data(4 * MIB);
+    let files = Arc::new(Server::new(data.clone()));
+    let files_url = Arc::clone(&files).start().await;
+    let entry = Arc::new(Server {
+        redirect_to: Some(files_url),
+        ..Server::new(Bytes::new())
+    });
+    let entry_url = Arc::clone(&entry).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = DownloadCtx {
+        headers: vec![
+            ("authorization".to_owned(), "Bearer secret".to_owned()),
+            ("Cookie".to_owned(), "session=secret".to_owned()),
+        ],
+        ..ctx(dir.path())
+    };
+
+    within(downloader(4).download(&http(&entry_url), &ctx))
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), data);
+    assert!(entry.saw_credentials.load(Ordering::SeqCst));
+    assert!(!files.saw_credentials.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn corrupt_stored_chunk_table_restarts_from_zero() {
+    let data = test_data(4 * MIB);
+    let len = data.len() as u64;
+    let server = Arc::new(Server::new(data.clone()));
+    let url = Arc::clone(&server).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx(dir.path());
+    std::fs::write(&ctx.part_path, vec![0; data.len()]).unwrap();
+    let overfull = Chunk {
+        start: 0,
+        end: len,
+        done: len + 5,
+    };
+    *ctx.state.lock().unwrap() = Some(DownloadState::Http(HttpState {
+        final_url: Some(url.clone()),
+        size: Some(len),
+        etag: Some("\"v1\"".to_owned()),
+        last_modified: None,
+        chunks: vec![overfull],
+    }));
+
+    within(downloader(4).download(&http(&url), &ctx))
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(target(dir.path())).unwrap(), data);
+    assert!(server.served.load(Ordering::SeqCst) >= len);
 }
 
 /// `cargo test -p rd-engine --release --test http -- --ignored --nocapture`
@@ -450,4 +715,38 @@ async fn local_throughput() {
         std::fs::metadata(target(dir.path())).unwrap().len(),
         data.len() as u64
     );
+}
+
+/// Downloads `seconds` worth of data at a 1 MiB/s limit over 4 connections and checks the time.
+async fn assert_speed_limit_holds(seconds: usize) {
+    let limit = MIB;
+    let data = test_data(seconds * limit);
+    let url = Arc::new(Server::new(data)).start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let limiter = Arc::new(rd_net::RateLimiter::new(limit as u64));
+    // Built first: creating the client loads the system proxy settings, which takes a moment.
+    let downloader = downloader(4).with_rate_limiter(limiter);
+    let started = Instant::now();
+
+    downloader
+        .download(&http(&url), &ctx(dir.path()))
+        .await
+        .unwrap();
+
+    let took = started.elapsed().as_secs_f64();
+    let speed = (seconds * limit) as f64 / took / limit as f64;
+    println!("{seconds} MiB in {took:.2} s = {speed:.3} × limit");
+    assert!((0.9..=1.1).contains(&speed), "speed {speed:.3} × limit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn speed_limit_holds_over_2_seconds() {
+    assert_speed_limit_holds(2).await;
+}
+
+/// Spec "Done when" (±10 % over 10 s): `cargo test -p rd-engine --test http -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes 10 s"]
+async fn speed_limit_holds_over_10_seconds() {
+    assert_speed_limit_holds(10).await;
 }

@@ -1,0 +1,22 @@
+{
+  "$type": "player",
+  "content": {
+    "feature": {
+      "metadata": { "id": "1111111111", "title": "Protected concert" },
+      "representations": [
+        {
+          "contentPackages": [
+            {
+              "contentClass": "HD_H.264_DASH_Widevine",
+              "contentNumber": "1111111112",
+              "media": { "href": "{base}/media/hd" },
+              "durationFactor": 1.0
+            }
+          ],
+          "type": "DashStreaming",
+          "quality": "HD"
+        }
+      ]
+    }
+  }
+}

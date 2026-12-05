@@ -23,6 +23,9 @@ pub struct Package {
     pub name: String,
     pub folder: PathBuf,
     pub list: PackageList,
+    /// The folder inside the download folder the user chose (R13); `None` = automatic: the package's
+    /// name, or the download folder itself for a single file (UI-Q6).
+    pub subfolder: Option<PathBuf>,
     pub links: Vec<Link>,
 }
 
@@ -33,6 +36,8 @@ pub struct Link {
     pub status: LinkStatus,
     /// Where the download writes; `None` until the engine picks it.
     pub part_path: Option<PathBuf>,
+    /// The finished file; differs from the part path's name when the file-exists policy renamed it.
+    pub final_path: Option<PathBuf>,
     /// Resume data; `None` until the download starts.
     pub state: Option<DownloadState>,
 }

@@ -10,5 +10,11 @@ publish = false
 workspace = true
 
 [dependencies]
+rd-core = { path = "../rd-core" }
 # Default features: rustls with the platform verifier (system roots), HTTP/2, proxy from env/system.
 reqwest = { version = "0.13.5", features = ["cookies"] }
+tokio = { version = "1.54.1", features = ["fs", "time"] }
+url = "2.5.9"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }

@@ -1,5 +1,6 @@
 //! Domain types and extension traits shared by all RuDownloader crates.
 
+pub mod file_name;
 mod media;
 mod package;
 pub mod plugin;

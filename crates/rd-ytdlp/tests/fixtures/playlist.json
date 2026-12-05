@@ -1,0 +1,58 @@
+{
+ "_type": "playlist",
+ "id": "PLzMcBGfZo4-lwGZWXz5Qgta_YNX3_vLS2",
+ "title": "AI Plays Flappy Bird - NEAT Python",
+ "webpage_url": "https://www.youtube.com/playlist?list=PLzMcBGfZo4-lwGZWXz5Qgta_YNX3_vLS2",
+ "entries": [
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "MMxFDaIOHsE",
+   "url": "https://www.youtube.com/watch?v=MMxFDaIOHsE",
+   "title": "Python Flappy Bird AI Tutorial (with NEAT) - Creating the Bird"
+  },
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "ps55secj7iU",
+   "url": "https://www.youtube.com/watch?v=ps55secj7iU",
+   "title": "Python Flappy Bird AI Tutorial (with NEAT) - Moving Birds"
+  },
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "1xkykD5Olok",
+   "url": "https://www.youtube.com/watch?v=1xkykD5Olok",
+   "title": "Python Flappy Bird AI Tutorial (with NEAT) - Pixel Perfect Collision w/ Pygame"
+  },
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "SYqQ5oddgcw",
+   "url": "https://www.youtube.com/watch?v=SYqQ5oddgcw",
+   "title": "Python Flappy Bird AI Tutorial (with NEAT) - Finishing the Graphics"
+  },
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "MPFWsRjDmnU",
+   "url": "https://www.youtube.com/watch?v=MPFWsRjDmnU",
+   "title": "Python Flappy Bird AI Tutorial (with NEAT) - NEAT Configuration and Explanation"
+  },
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "wQWWzBHUJWM",
+   "url": "https://www.youtube.com/watch?v=wQWWzBHUJWM",
+   "title": "Python Flappy Bird AI Tutorial (with NEAT) - Implementing NEAT/Creating Fitness Function"
+  },
+  {
+   "_type": "url",
+   "ie_key": "Youtube",
+   "id": "NPbHUyVDYDw",
+   "url": "https://www.youtube.com/watch?v=NPbHUyVDYDw",
+   "title": "Python Flappy Bird AI Tutorial (with NEAT) - Finishing Touches and Testing"
+  },
+  null
+ ]
+}

@@ -1,0 +1,44 @@
+{
+  "$type": "player",
+  "content": {
+    "feature": {
+      "metadata": {
+        "id": "9208205928595568917",
+        "cmlsId": "DMM_MOVIE_9208205928595568917",
+        "title": "ALESTORM: W:O:A 2026",
+        "originalTitle": "Konzert vom: 02.08.2026 01:00",
+        "featureType": "Main Movie",
+        "yearOfProduction": 2026,
+        "runtimeInSeconds": 3600,
+        "assetType": "movie"
+      },
+      "purchasableContentNumbers": [9221438342942227828],
+      "representations": [
+        {
+          "contentPackages": [
+            {
+              "contentClass": "VR_H.264_HLS",
+              "contentNumber": "9221438342942227829",
+              "media": { "href": "{base}/media/vr" },
+              "durationFactor": 1.0
+            }
+          ],
+          "type": "HlsStreaming",
+          "quality": "VR"
+        },
+        {
+          "contentPackages": [
+            {
+              "contentClass": "HD_H.264_HLS",
+              "contentNumber": "9221438342942227828",
+              "media": { "href": "{base}/media/hd" },
+              "durationFactor": 1.0
+            }
+          ],
+          "type": "HlsStreaming",
+          "quality": "HD"
+        }
+      ]
+    }
+  }
+}

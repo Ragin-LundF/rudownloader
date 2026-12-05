@@ -8,3 +8,24 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+aes = "0.9.4"
+async-trait = "0.1.92"
+cbc = "0.2.1"
+# Feature `log` is required: the crate imports `tracing` unconditionally and fails to compile without it.
+dash-mpd-core = { version = "0.1.0", default-features = false, features = ["log"] }
+futures-util = "0.3.34"
+m3u8-rs = "6.0.1"
+rd-core = { path = "../rd-core" }
+rd-net = { path = "../rd-net" }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "process"] }
+url = "2.5.9"
+
+[dev-dependencies]
+bytes = "1.12.2"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread"] }

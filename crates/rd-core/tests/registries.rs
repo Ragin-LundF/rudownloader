@@ -142,6 +142,7 @@ fn engine_reads_the_state_while_the_download_runs() {
         part_path: PathBuf::from("/downloads/a.part"),
         state: Arc::clone(&state),
         downloaded: Arc::new(AtomicU64::new(0)),
+        expected_size: None,
     };
     let transfer = Transfer::Http {
         url: Url::parse("https://files.example/a.bin").unwrap(),
@@ -232,6 +233,7 @@ fn post_processor_chain_runs_in_order_and_stops_at_first_failure() {
         name: "p".to_owned(),
         folder: PathBuf::from("/tmp/p"),
         list: PackageList::Downloads,
+        subfolder: None,
         links: Vec::new(),
     };
 

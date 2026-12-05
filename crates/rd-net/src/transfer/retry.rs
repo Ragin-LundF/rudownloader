@@ -22,13 +22,13 @@ impl Default for RetryPolicy {
     }
 }
 
-pub(super) enum Failure {
+pub enum Failure {
     Transient(String),
     Fatal(DownloadError),
 }
 
-impl From<rd_net::reqwest::Error> for Failure {
-    fn from(error: rd_net::reqwest::Error) -> Self {
+impl From<reqwest::Error> for Failure {
+    fn from(error: reqwest::Error) -> Self {
         if error.is_builder() {
             Self::Fatal(DownloadError::Network(error.to_string()))
         } else {
@@ -43,7 +43,7 @@ impl From<std::io::Error> for Failure {
     }
 }
 
-pub(super) struct Backoff {
+pub struct Backoff {
     policy: RetryPolicy,
     failures: u32,
 }

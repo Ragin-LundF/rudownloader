@@ -1,5 +1,12 @@
 use std::time::Duration;
 
+mod local_host;
+mod rate_limiter;
+pub mod transfer;
+
+pub use local_host::is_local_host;
+pub use rate_limiter::RateLimiter;
+
 pub use reqwest;
 pub use reqwest::Client;
 

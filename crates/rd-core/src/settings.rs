@@ -18,6 +18,8 @@ pub struct Settings {
     pub ffmpeg_path: Option<PathBuf>,
     pub ytdlp_enabled: bool,
     pub ytdlp_path: Option<PathBuf>,
+    /// When the latest yt-dlp release was last looked up (Unix seconds); the check runs once a day (Q4).
+    pub ytdlp_release_checked: Option<u64>,
     pub preferred_video_quality: VideoQuality,
     /// `None` = system language.
     pub subtitle_language: Option<String>,
@@ -45,6 +47,7 @@ impl Default for Settings {
             ffmpeg_path: None,
             ytdlp_enabled: true,
             ytdlp_path: None,
+            ytdlp_release_checked: None,
             preferred_video_quality: VideoQuality::Highest,
             subtitle_language: None,
             language: Language::En,

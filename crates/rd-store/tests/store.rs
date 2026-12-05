@@ -28,6 +28,8 @@ fn item(source: &str, transfer: Transfer) -> MediaItem {
             bitrate: None,
             codecs: Some("avc1".to_owned()),
             container: "mp4".to_owned(),
+            size: Some(4_000_000),
+            audio_only: false,
         }],
         selected: 0,
         package_hint: None,
@@ -42,6 +44,7 @@ fn http_link(id: i64, chunks: Vec<Chunk>) -> Link {
         item: item(&source, Transfer::Http { url: url(&source) }),
         status: LinkStatus::Paused,
         part_path: Some(PathBuf::from(format!("/downloads/{id}.bin.part"))),
+        final_path: None,
         state: Some(DownloadState::Http(HttpState {
             final_url: Some(url("https://cdn.example/a.bin")),
             size: Some(4_000_000),
@@ -62,6 +65,7 @@ fn sample_packages() -> Vec<Package> {
             name: "Unchecked".to_owned(),
             folder: PathBuf::from("/downloads/Unchecked"),
             list: PackageList::AddLinks,
+            subfolder: Some(PathBuf::from("Live")),
             links: vec![Link {
                 id: LinkId(10),
                 item: item(
@@ -73,6 +77,7 @@ fn sample_packages() -> Vec<Package> {
                 ),
                 status: LinkStatus::Online,
                 part_path: None,
+                final_path: None,
                 state: None,
             }],
         },
@@ -81,6 +86,7 @@ fn sample_packages() -> Vec<Package> {
             name: "Running".to_owned(),
             folder: PathBuf::from("/downloads/Running"),
             list: PackageList::Downloads,
+            subfolder: None,
             links: vec![
                 http_link(
                     20,
@@ -111,6 +117,7 @@ fn sample_packages() -> Vec<Package> {
                         reason: "timeout".to_owned(),
                     },
                     part_path: Some(PathBuf::from("/downloads/stream.part")),
+                    final_path: Some(PathBuf::from("/downloads/stream (2).mp4")),
                     state: Some(DownloadState::Segments(SegmentState { done: bitmap })),
                 },
             ],
@@ -243,6 +250,46 @@ fn save_state_replaces_only_that_links_state() {
 }
 
 #[test]
+fn update_links_writes_status_paths_and_state_and_skips_unstored_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rd.db");
+    let mut packages = sample_packages();
+    let mut store = Store::open(&path).unwrap();
+    store.save_packages(&packages).unwrap();
+
+    let link = &mut packages[1].links[0];
+    link.status = LinkStatus::Finished;
+    link.final_path = Some(PathBuf::from("/downloads/done.bin"));
+    link.state = None;
+    let unstored = http_link(99, Vec::new());
+    store
+        .update_links(&[packages[1].links[0].clone(), unstored])
+        .unwrap();
+
+    assert_eq!(reopen(&path), packages);
+}
+
+#[test]
+fn post_processed_flag_survives_reopen_and_package_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rd.db");
+    let packages = sample_packages();
+    let mut store = Store::open(&path).unwrap();
+    store.save_packages(&packages).unwrap();
+
+    store.mark_post_processed(PackageId(2)).unwrap();
+    store.mark_post_processed(PackageId(77)).unwrap();
+    store.save_packages(&packages).unwrap();
+    drop(store);
+
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened.post_processed().unwrap(),
+        [PackageId(2)].into_iter().collect()
+    );
+}
+
+#[test]
 fn cookie_and_authorization_headers_are_not_stored() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rd.db");
@@ -272,7 +319,7 @@ fn cookie_and_authorization_headers_are_not_stored() {
 #[test]
 fn corrupt_rows_are_reported_not_loaded() {
     let cases = [
-        "PRAGMA foreign_keys = OFF; INSERT INTO links VALUES (99, 7, '{}', '{}', NULL)",
+        "PRAGMA foreign_keys = OFF; INSERT INTO links VALUES (99, 7, '{}', '{}', NULL, NULL)",
         "UPDATE segment_states SET segment_count = 100",
         "UPDATE packages SET list = 'trash' WHERE id = 1",
         "PRAGMA foreign_keys = OFF; DELETE FROM http_states",
@@ -314,6 +361,7 @@ fn opens_and_loads_ten_thousand_links_quickly() {
             name: format!("Package {p}"),
             folder: PathBuf::from(format!("/downloads/{p}")),
             list: PackageList::Downloads,
+            subfolder: None,
             links: (0..100)
                 .map(|l| {
                     let chunks = (0..4)

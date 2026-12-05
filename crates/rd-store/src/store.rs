@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rd_core::{
@@ -9,7 +9,12 @@ use rusqlite::{Connection, Transaction, params};
 use url::Url;
 
 /// Schema migrations; entry `n` upgrades `user_version` n to n + 1. Append only.
-const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema_v1.sql"),
+    include_str!("schema_v2.sql"),
+    include_str!("schema_v3.sql"),
+    include_str!("schema_v4.sql"),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -67,13 +72,49 @@ impl Store {
     /// Replaces only the state of one link (the periodic flush while a download runs).
     pub fn save_state(&mut self, link: LinkId, state: &DownloadState) -> Result<()> {
         let tx = self.conn.transaction()?;
-        // The cascade drops the old chunks with the HTTP state.
-        tx.prepare_cached("DELETE FROM http_states WHERE link_id = ?1")?
-            .execute([link.0])?;
-        tx.prepare_cached("DELETE FROM segment_states WHERE link_id = ?1")?
-            .execute([link.0])?;
-        save_state_rows(&tx, link, state)?;
+        replace_state(&tx, link, Some(state))?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes status, paths and state of already stored links in one transaction, without rewriting
+    /// their packages. Links that are not stored (yet) are skipped.
+    pub fn update_links(&mut self, links: &[Link]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for link in links {
+            let updated = tx
+                .prepare_cached(
+                    "UPDATE links SET status = ?2, part_path = ?3, final_path = ?4 WHERE id = ?1",
+                )?
+                .execute(params![
+                    link.id.0,
+                    serde_json::to_string(&link.status)?,
+                    link.part_path.as_deref().map(path_text).transpose()?,
+                    link.final_path.as_deref().map(path_text).transpose()?
+                ])?;
+            if updated == 1 {
+                replace_state(&tx, link.id, link.state.as_ref())?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Packages whose post-processing ran.
+    pub fn post_processed(&self) -> Result<HashSet<PackageId>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id FROM packages WHERE post_processed = 1")?;
+        let ids = statement.query_map([], |row| Ok(PackageId(row.get(0)?)))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Unknown ids are ignored.
+    pub fn mark_post_processed(&mut self, id: PackageId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE packages SET post_processed = 1 WHERE id = ?1",
+            [id.0],
+        )?;
         Ok(())
     }
 
@@ -84,9 +125,11 @@ impl Store {
     }
 
     fn load_package_rows(&self) -> Result<Vec<Package>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, name, folder, list FROM packages ORDER BY id")?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, folder, list, subfolder, \
+             (SELECT COUNT(*) FROM links WHERE package_id = packages.id) \
+             FROM packages ORDER BY id",
+        )?;
         let mut rows = statement.query([])?;
         let mut packages = Vec::new();
         while let Some(row) = rows.next()? {
@@ -95,7 +138,9 @@ impl Store {
                 name: row.get(1)?,
                 folder: PathBuf::from(row.get::<_, String>(2)?),
                 list: list_from_text(&row.get::<_, String>(3)?)?,
-                links: Vec::new(),
+                subfolder: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                // Sized up front: grown link by link, the spare room stays for the whole run (T17).
+                links: Vec::with_capacity(row.get(5)?),
             });
         }
         Ok(packages)
@@ -108,9 +153,9 @@ impl Store {
             .enumerate()
             .map(|(index, package)| (package.id.0, index))
             .collect();
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, package_id, item, status, part_path FROM links ORDER BY id")?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, package_id, item, status, part_path, final_path FROM links ORDER BY id",
+        )?;
         let mut rows = statement.query([])?;
         let mut link_index = HashMap::new();
         while let Some(row) = rows.next()? {
@@ -121,11 +166,16 @@ impl Store {
                 .ok_or_else(|| StoreError::Corrupt(format!("link {id} without package")))?;
             let links = &mut packages[package].links;
             link_index.insert(id, (package, links.len()));
+            let mut item: MediaItem = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            // Parsing leaves room for 4 variants (~1 KB) that would stay for the whole run; trimmed
+            // here, before the next link, the freed block is reused instead of fragmenting (T17).
+            item.variants.shrink_to_fit();
             links.push(Link {
                 id: LinkId(id),
-                item: serde_json::from_str(&row.get::<_, String>(2)?)?,
+                item,
                 status: serde_json::from_str(&row.get::<_, String>(3)?)?,
                 part_path: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+                final_path: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
                 state: None,
             });
         }
@@ -219,14 +269,16 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 fn save_package(tx: &Transaction, package: &Package) -> Result<()> {
     tx.prepare_cached(
-        "INSERT INTO packages (id, name, folder, list) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT (id) DO UPDATE SET name = excluded.name, folder = excluded.folder, list = excluded.list",
+        "INSERT INTO packages (id, name, folder, list, subfolder) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name, folder = excluded.folder,
+             list = excluded.list, subfolder = excluded.subfolder",
     )?
     .execute(params![
         package.id.0,
         package.name,
         path_text(&package.folder)?,
-        list_text(package.list)
+        list_text(package.list),
+        package.subfolder.as_deref().map(path_text).transpose()?
     ])?;
     // Rewriting the links is simpler than diffing; the cascade drops old states and chunks.
     tx.prepare_cached("DELETE FROM links WHERE package_id = ?1")?
@@ -236,14 +288,16 @@ fn save_package(tx: &Transaction, package: &Package) -> Result<()> {
         tx.prepare_cached("DELETE FROM links WHERE id = ?1")?
             .execute([link.id.0])?;
         tx.prepare_cached(
-            "INSERT INTO links (id, package_id, item, status, part_path) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO links (id, package_id, item, status, part_path, final_path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
         .execute(params![
             link.id.0,
             package.id.0,
             item_json(&link.item)?,
             serde_json::to_string(&link.status)?,
-            link.part_path.as_deref().map(path_text).transpose()?
+            link.part_path.as_deref().map(path_text).transpose()?,
+            link.final_path.as_deref().map(path_text).transpose()?
         ])?;
         if let Some(state) = &link.state {
             save_state_rows(tx, link.id, state)?;
@@ -263,6 +317,18 @@ fn item_json(item: &MediaItem) -> Result<String> {
     let mut public = item.clone();
     public.headers.retain(|header| !is_secret(header));
     Ok(serde_json::to_string(&public)?)
+}
+
+fn replace_state(tx: &Transaction, link: LinkId, state: Option<&DownloadState>) -> Result<()> {
+    // The cascade drops the old chunks with the HTTP state.
+    tx.prepare_cached("DELETE FROM http_states WHERE link_id = ?1")?
+        .execute([link.0])?;
+    tx.prepare_cached("DELETE FROM segment_states WHERE link_id = ?1")?
+        .execute([link.0])?;
+    match state {
+        Some(state) => save_state_rows(tx, link, state),
+        None => Ok(()),
+    }
 }
 
 fn save_state_rows(tx: &Transaction, link: LinkId, state: &DownloadState) -> Result<()> {

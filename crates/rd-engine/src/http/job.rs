@@ -1,19 +1,21 @@
-use std::io::SeekFrom;
+use std::fs::File;
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rd_core::plugin::DownloadError;
 use rd_core::{DownloadState, HttpState};
+use rd_net::RateLimiter;
 use rd_net::reqwest::{Client, Response, StatusCode};
-use tokio::fs::{File, OpenOptions};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::task::JoinSet;
+use tokio::fs::OpenOptions;
+use tokio::task::{JoinSet, spawn_blocking};
 use url::Url;
 
-use super::retry::{Backoff, Failure, RetryPolicy};
 use super::table::ChunkTable;
-use super::{content_range, lock, send_get, wrong_range};
+use super::{lock, wrong_range};
+use rd_net::transfer::{Backoff, Failure, RetryPolicy, content_range, send_get};
 
 /// Bytes collected per connection before they are written (NFR: ≥ 1 MiB).
 const BUFFER_SIZE: usize = 1024 * 1024;
@@ -32,6 +34,7 @@ pub(super) struct Job {
     pub meta: HttpState,
     pub state: Arc<Mutex<Option<DownloadState>>>,
     pub downloaded: Arc<AtomicU64>,
+    pub limiter: Arc<RateLimiter>,
 }
 
 impl Job {
@@ -51,7 +54,7 @@ impl Job {
             workers.spawn(Arc::clone(&self).work(i, response));
         }
         while let Some(joined) = workers.join_next().await {
-            joined.map_err(std::io::Error::other)??;
+            joined.map_err(io::Error::other)??;
         }
         Ok(())
     }
@@ -61,9 +64,13 @@ impl Job {
         mut i: usize,
         mut first: Option<Response>,
     ) -> Result<(), DownloadError> {
-        let mut file = OpenOptions::new().write(true).open(&self.part_path).await?;
+        // A plain std file written on a blocking thread: `tokio::fs::File` would copy every buffer
+        // into its own (memory NFR, T17).
+        let file = OpenOptions::new().write(true).open(&self.part_path).await?;
+        let file = Arc::new(file.into_std().await);
+        let mut buf = Vec::with_capacity(BUFFER_SIZE);
         loop {
-            self.fetch_chunk(i, &mut file, first.take()).await?;
+            self.fetch_chunk(i, &file, &mut buf, first.take()).await?;
             match self.table().next_chunk() {
                 Some(next) => i = next,
                 None => return Ok(()),
@@ -74,17 +81,17 @@ impl Job {
     async fn fetch_chunk(
         &self,
         i: usize,
-        file: &mut File,
+        file: &Arc<File>,
+        buf: &mut Vec<u8>,
         mut response: Option<Response>,
     ) -> Result<(), DownloadError> {
-        let mut buf = Vec::with_capacity(BUFFER_SIZE);
         let mut backoff = Backoff::new(self.retry);
         while !self.table().is_complete(i) {
             let before = self.table().next_byte(i);
             let outcome = match response.take() {
-                Some(response) => self.stream(i, response, &mut buf, file).await,
+                Some(response) => self.stream(i, response, buf, file).await,
                 None => match self.request(i).await {
-                    Ok(response) => self.stream(i, response, &mut buf, file).await,
+                    Ok(response) => self.stream(i, response, buf, file).await,
                     Err(failure) => Err(failure),
                 },
             };
@@ -96,7 +103,7 @@ impl Job {
             }
             backoff.wait(failure).await?;
             if !self.ranged {
-                self.restart(i, &mut buf, file).await?;
+                self.restart(i, buf, file).await?;
             }
         }
         Ok(())
@@ -138,7 +145,7 @@ impl Job {
         i: usize,
         mut response: Response,
         buf: &mut Vec<u8>,
-        file: &mut File,
+        file: &Arc<File>,
     ) -> Result<(), Failure> {
         while let Some(bytes) = response.chunk().await? {
             let (taken, complete) = {
@@ -146,6 +153,11 @@ impl Job {
                 let taken = table.accept(i, bytes.len());
                 (taken, table.is_complete(i))
             };
+            // Only bytes the chunk takes count; the rest of a response cut off at the chunk end is dropped.
+            self.limiter.acquire(taken).await;
+            // The last piece before a flush overflows the 1 MiB; grow by just that piece instead of
+            // doubling to 2 MiB per connection (memory NFR, T17).
+            buf.reserve_exact(taken);
             buf.extend_from_slice(&bytes[..taken]);
             if complete || buf.len() >= BUFFER_SIZE {
                 self.flush(i, buf, file).await?;
@@ -164,14 +176,22 @@ impl Job {
 
     /// Writes the buffer to the part file, then records it in the table and the shared state.
     /// No fsync per buffer: the state is safe against an app crash, not against a power loss.
-    async fn flush(&self, i: usize, buf: &mut Vec<u8>, file: &mut File) -> std::io::Result<()> {
+    async fn flush(&self, i: usize, buf: &mut Vec<u8>, file: &Arc<File>) -> io::Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
         let offset = self.table().write_offset(i);
-        file.seek(SeekFrom::Start(offset)).await?;
-        file.write_all(buf).await?;
-        file.flush().await?;
+        // The buffer moves to the blocking thread and back, so it is never copied. Dropped (pause),
+        // the write still completes, but the table and state never claim it.
+        let (data, file) = (std::mem::take(buf), Arc::clone(file));
+        let (data, written) = spawn_blocking(move || {
+            let written = file.write_all_at(&data, offset);
+            (data, written)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        *buf = data;
+        written?;
         let len = buf.len() as u64;
         buf.clear();
         let mut table = self.table();
@@ -187,9 +207,12 @@ impl Job {
     }
 
     /// Without ranges a failed transfer can only start over from byte zero.
-    async fn restart(&self, i: usize, buf: &mut Vec<u8>, file: &mut File) -> std::io::Result<()> {
+    async fn restart(&self, i: usize, buf: &mut Vec<u8>, file: &Arc<File>) -> io::Result<()> {
         buf.clear();
-        file.set_len(0).await?;
+        let file = Arc::clone(file);
+        spawn_blocking(move || file.set_len(0))
+            .await
+            .map_err(io::Error::other)??;
         self.table().restart(i);
         self.downloaded.store(0, Ordering::Relaxed);
         Ok(())
