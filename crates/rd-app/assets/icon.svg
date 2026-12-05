@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Source of icon.png (render: inkscape icon.svg -o icon.png -w 1024). Parallel chunks filling into one download. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1C2560"/><stop offset="1" stop-color="#0E1430"/></linearGradient>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#B9C8FF"/><stop offset="1" stop-color="#5B7BFF"/></linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%"><feGaussianBlur stdDeviation="14"/></filter>
+  </defs>
+  <rect x="100" y="112" width="824" height="824" rx="185" fill="#000" opacity=".28" filter="url(#shadow)"/>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <g stroke-width="52" stroke-linecap="round">
+    <path d="M392 250V560M472 250V560M552 250V560M632 250V560" stroke="#8FA6FF" stroke-opacity=".22"/>
+    <path d="M392 250V520M472 250V400M552 250V560M632 250V460" stroke="url(#fill)"/>
+  </g>
+  <path d="M362 650L512 770L662 650" stroke="#fff" fill="none" stroke-width="70" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
